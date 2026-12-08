@@ -7,7 +7,12 @@ import { AppShell } from '../components/layout/AppShell';
 import { INPUT_CLASSES } from '../components/forms/FormField';
 import { ErrorNotice, PanelSkeleton } from '../components/ui/StateViews';
 import { useAuth } from '../context/AuthContext';
-import { ApiClientError, apiRequest, fetchPilotMetrics } from '../lib/apiClient';
+import {
+  ApiClientError,
+  apiRequest,
+  fetchPilotMetrics,
+  fetchVerifications,
+} from '../lib/apiClient';
 
 export function ModeratorPage() {
   const { user } = useAuth();
@@ -34,6 +39,13 @@ export function ModeratorPage() {
   const pilotMetricsQuery = useQuery({
     queryKey: ['moderation-pilot-metrics'],
     queryFn: () => fetchPilotMetrics(),
+    enabled: isModerator,
+    retry: false,
+  });
+
+  const verificationQuery = useQuery({
+    queryKey: ['verifications', user?.id],
+    queryFn: () => fetchVerifications(),
     enabled: isModerator,
     retry: false,
   });
@@ -66,6 +78,9 @@ export function ModeratorPage() {
 
   const cases = casesQuery.data?.cases ?? [];
   const auditLogs = auditQuery.data?.auditLogs ?? [];
+  const pendingReviews = (verificationQuery.data?.sessions ?? []).filter(
+    (session) => session.status === 'pending_review',
+  );
 
   return (
     <AppShell>
@@ -108,15 +123,16 @@ export function ModeratorPage() {
             Sign In as Moderator at /auth
           </Link>
         </section>
-      ) : casesQuery.isLoading || auditQuery.isLoading ? (
+      ) : casesQuery.isLoading || auditQuery.isLoading || verificationQuery.isLoading ? (
         <PanelSkeleton rows={4} />
-      ) : casesQuery.isError || auditQuery.isError ? (
+      ) : casesQuery.isError || auditQuery.isError || verificationQuery.isError ? (
         <ErrorNotice
           title="Unable to load moderation queue"
           message="Ensure the API server is running and your moderator session is valid."
           onRetry={() => {
             void casesQuery.refetch();
             void auditQuery.refetch();
+            void verificationQuery.refetch();
           }}
         />
       ) : (
@@ -144,6 +160,43 @@ export function ModeratorPage() {
               </div>
             ))}
           </div>
+
+          <section className="rounded-xl border border-violet-400/25 bg-violet-500/5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-violet-200">
+                  Ownership Verification Reviews
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Matching evidence is not authorization. Approve only after independently reviewing the claim.
+                </p>
+              </div>
+              <Link
+                to="/verification"
+                className="rounded-lg border border-violet-400/30 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/10"
+              >
+                Open Verification Queue
+              </Link>
+            </div>
+            {pendingReviews.length > 0 ? (
+              <ul className="mt-3 space-y-2">
+                {pendingReviews.map((session) => (
+                  <li key={session.id}>
+                    <Link
+                      to={`/verification?session=${encodeURIComponent(session.id)}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090E1A] px-3 py-2 text-xs hover:border-violet-400/35"
+                    >
+                      <span className="font-mono-tabular text-violet-200">{session.id}</span>
+                      <span className="text-slate-300">{session.itemTitle}</span>
+                      <span className="text-amber-200">Pending decision</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-3 text-xs text-slate-500">No ownership reviews are pending.</p>
+            )}
+          </section>
 
           {pilotMetricsQuery.data ? (
             <section

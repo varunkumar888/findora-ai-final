@@ -23,6 +23,7 @@ const TYPE_LABELS: Record<'all' | NotificationType, string> = {
   verification_required: 'Verification Needed',
   verification_completed: 'Verified',
   verification_rejected: 'Rejected',
+  verification_expired: 'Expired',
   handover_scheduled: 'Handover',
   handover_cancelled: 'Cancelled',
   recovery_confirmed: 'Recovered',

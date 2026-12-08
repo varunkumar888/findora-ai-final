@@ -14,7 +14,7 @@ import { runEvaluationBenchmark } from '../eval/runEval.js';
 const tempDirs: string[] = [];
 const openDbs: Array<ReturnType<typeof openDatabase>> = [];
 
-function createEnv() {
+function createEnv(seedDemo = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'findora-phase7-'));
   tempDirs.push(dir);
   const dbPath = path.join(dir, 'test.sqlite');
@@ -22,16 +22,18 @@ function createEnv() {
   fs.mkdirSync(uploadDir, { recursive: true });
 
   const config = loadConfig({
+    nodeEnv: 'development',
     databasePath: dbPath,
     uploadStorageDir: uploadDir,
     cookieSecure: false,
     hmacSecret: 'phase7-hardening-secret-32chars-minimum!',
+    seedDemoData: true,
   });
 
   const db = openDatabase(dbPath);
   openDbs.push(db);
   const mig = runMigrations(db);
-  seedDemoDatabase(db, config);
+  if (seedDemo) seedDemoDatabase(db, config);
   const orchestrator = new InvestigationOrchestrator(db, config);
   const app = createApp(db, config, mig.currentVersion, orchestrator);
   return { dir, db, config, app, uploadDir };
@@ -75,13 +77,126 @@ describe('Phase 7 Security, Isolation, Health & Evaluation Hardening', () => {
       }),
     ).toThrow(/CORS_ORIGIN/);
 
+    expect(() =>
+      loadConfig({
+        nodeEnv: 'production',
+        seedDemoData: true,
+      }),
+    ).toThrow(/SEED_DEMO_DATA=true is forbidden/);
+
+    const previousSeedSetting = process.env.SEED_DEMO_DATA;
+    process.env.SEED_DEMO_DATA = 'true';
+    try {
+      expect(() => loadConfig({ nodeEnv: 'production' })).toThrow(
+        /SEED_DEMO_DATA=true is forbidden/,
+      );
+    } finally {
+      if (previousSeedSetting === undefined) {
+        delete process.env.SEED_DEMO_DATA;
+      } else {
+        process.env.SEED_DEMO_DATA = previousSeedSetting;
+      }
+    }
+
     const prodCfg = loadConfig({
       nodeEnv: 'production',
       hmacSecret: 'a-strong-unique-production-hmac-secret-64-bytes-long-random',
       corsOrigins: ['https://pilot.findora.example'],
+      seedDemoData: false,
     });
     expect(prodCfg.seedDemoData).toBe(false);
     expect(prodCfg.cookieSecure).toBe(true);
+    expect(prodCfg.corsOrigins).toEqual(['https://pilot.findora.example']);
+
+    const devCfg = loadConfig({
+      nodeEnv: 'development',
+      corsOrigins: ['http://localhost:5173'],
+    });
+    expect(devCfg.corsOrigins).toEqual([
+      'http://localhost:5173',
+      'http://localhost:5174',
+    ]);
+
+    expect(() =>
+      loadConfig({
+        nodeEnv: 'production',
+        hmacSecret: 'a-strong-unique-production-hmac-secret-64-bytes-long-random',
+        corsOrigins: ['https://pilot.findora.example'],
+        seedDemoData: false,
+        cookieSecure: false,
+      }),
+    ).toThrow(/COOKIE_SECURE=false is forbidden/);
+  });
+
+  it('keeps demo moderator login available in development but blocks production seeding and authentication', async () => {
+    const { db, config, app } = createEnv();
+
+    const devAgent = request.agent(app);
+    const devCsrf = await devAgent.get('/api/auth/csrf');
+    const devLogin = await devAgent
+      .post('/api/auth/login')
+      .set('X-CSRF-Token', devCsrf.body.csrfToken)
+      .send({ email: 'mod.safety@campus.edu', password: 'FindoraMod2026!' });
+    expect(devLogin.status).toBe(200);
+    expect(devLogin.body.user.role).toBe('moderator');
+
+    const productionConfig = loadConfig({
+      ...config,
+      nodeEnv: 'production',
+      corsOrigins: ['https://pilot.findora.example'],
+      seedDemoData: false,
+      cookieSecure: true,
+    });
+    const emptyEnv = createEnv(false);
+    const emptyProductionConfig = loadConfig({
+      ...emptyEnv.config,
+      nodeEnv: 'production',
+      corsOrigins: ['https://pilot.findora.example'],
+      seedDemoData: false,
+      cookieSecure: true,
+    });
+    expect(
+      (emptyEnv.db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt,
+    ).toBe(0);
+    expect(() => seedDemoDatabase(emptyEnv.db, emptyProductionConfig)).toThrow(
+      /Demo data seeding is forbidden/,
+    );
+    expect(
+      (emptyEnv.db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt,
+    ).toBe(0);
+
+    const productionApp = createApp(
+      db,
+      productionConfig,
+      5,
+      new InvestigationOrchestrator(db, productionConfig),
+    );
+    const productionCsrf = await request(productionApp).get('/api/auth/csrf');
+    const cookieHeader = productionCsrf.headers['set-cookie'];
+    const productionCsrfCookie = Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader;
+    if (!productionCsrfCookie) throw new Error('Production CSRF cookie was not set.');
+    const productionLogin = await request(productionApp)
+      .post('/api/auth/login')
+      .set('X-CSRF-Token', productionCsrf.body.csrfToken)
+      .set('Cookie', productionCsrfCookie.split(';')[0]!)
+      .send({ email: 'mod.safety@campus.edu', password: 'FindoraMod2026!' });
+    expect(productionLogin.status).toBe(401);
+    expect(productionLogin.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    const rawSetCookie: unknown = devLogin.headers['set-cookie'];
+    const setCookieValues = Array.isArray(rawSetCookie)
+      ? rawSetCookie.filter((cookie): cookie is string => typeof cookie === 'string')
+      : typeof rawSetCookie === 'string'
+        ? [rawSetCookie]
+        : [];
+    const demoSessionCookie = setCookieValues
+      .find((cookie) => cookie.startsWith('findora_session='))
+      ?.split(';')[0];
+    expect(demoSessionCookie).toBeDefined();
+    const legacySessionRequest = await request(productionApp)
+      .get('/api/auth/me')
+      .set('Cookie', demoSessionCookie!);
+    expect(legacySessionRequest.status).toBe(401);
   });
 
   it('prevents real user reports from matching against seeded demo fixtures', async () => {
@@ -129,7 +244,7 @@ describe('Phase 7 Security, Isolation, Health & Evaluation Hardening', () => {
     expect(healthOk.status).toBe(200);
     expect(healthOk.body.ok).toBe(true);
     expect(healthOk.body.storageReady).toBe(true);
-    expect(healthOk.body.migrationVersion).toBe(4);
+    expect(healthOk.body.migrationVersion).toBe(5);
 
     // Sign in and attempt corrupted JPEG header upload
     const agent = request.agent(app);

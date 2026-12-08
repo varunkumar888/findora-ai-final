@@ -5,7 +5,7 @@ Base URL (local dev): `http://localhost:3001/api` (proxied via Vite `/api` in de
 ## Security & Session Model
 - **Authentication:** `HttpOnly`, `SameSite=Lax`, `Path=/` opaque session cookie (`findora_session`). `Secure` is enabled automatically when `NODE_ENV=production` or `COOKIE_SECURE=true`.
 - **CSRF Protection:** Double-submit / session-bound `X-CSRF-Token` header required on all state-mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`), issued on `/api/auth/login`, `/api/auth/signup`, and `/api/auth/me` (or `/api/auth/csrf`).
-- **Rate Limiting:** Sliding-window rate limiters on `/api/auth/*` and `/api/verifications/*/attempts` and `/api/uploads`.
+- **Rate Limiting:** Sliding-window rate limiters on `/api/auth/*`, password-reset requests (5/hour/IP), password-reset confirmations (10/15 minutes/IP), `/api/verifications/*/attempts`, and `/api/uploads`.
 - **Error Shape:**
   ```json
   {
@@ -22,7 +22,7 @@ Base URL (local dev): `http://localhost:3001/api` (proxied via Vite `/api` in de
 ## Endpoints
 
 ### 1. Health & Meta
-- `GET /api/health` — Runs SQLite `SELECT 1` liveness probe, verifies `UPLOAD_STORAGE_DIR`, and returns `{ ok: true, db: "sqlite", migrationVersion: 4, environment, storageReady: true, activeInvestigations, failedInvestigationsLast24h, databaseSizeBytes, uploadStorageBytes }` (`503` if database unavailable).
+- `GET /api/health` — Runs SQLite `SELECT 1` liveness probe, verifies `UPLOAD_STORAGE_DIR`, and returns `{ ok: true, db: "sqlite", migrationVersion: 5, environment, storageReady: true, activeInvestigations, failedInvestigationsLast24h, databaseSizeBytes, uploadStorageBytes }` (`503` if database unavailable).
 
 ### 2. Authentication & Session
 - `GET /api/auth/csrf` — Returns `{ csrfToken }` (rotates or binds to active session/anonymous pre-auth token).
@@ -30,8 +30,8 @@ Base URL (local dev): `http://localhost:3001/api` (proxied via Vite `/api` in de
 - `POST /api/auth/login` — Body: `loginSchema`. Verifies `scrypt` hash with `timingSafeEqual`, creates session, sets `HttpOnly` cookie, returns `{ user, csrfToken }`.
 - `POST /api/auth/logout` — Revokes active session in `auth_sessions`, clears cookie.
 - `GET /api/auth/me` — Returns `{ user, csrfToken }` (`401` if unauthenticated).
-- `POST /api/auth/password-reset/request` — Body: `passwordResetSchema`. Generates hashed single-use token in `password_reset_tokens` (returns generic `202` without leaking whether email exists; no token returned in production response).
-- `POST /api/auth/password-reset/confirm` — Body: `{ token, newPassword }`. Consumes valid unexpired token, updates `password_hash`, revokes existing sessions.
+- `POST /api/auth/password-reset/request` — Body: `passwordResetSchema`. Requires `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_BASE_URL` together. Sends a 15-minute reset link using a cryptographically random token; only its SHA-256 hash is stored. Returns the same generic `202` for known and unknown accounts when configured, including provider delivery failures; the response explicitly does not confirm delivery. Returns `503` with a safe configuration message if delivery is not configured.
+- `POST /api/auth/password-reset/confirm` — Body: `{ token, newPassword }` (64-character hex token; password minimum 8 characters). Atomically consumes a valid, unexpired, single-use token, updates the scrypt password hash, and revokes existing sessions. Tokens are carried in the frontend URL fragment and are not sent in the initial page request.
 
 ### 3. Lost & Found Reports
 - `GET /api/reports` — Query: `?type=lost|found&category=...&zone=...&status=...&q=...&includeDemo=true|false&page=1&limit=20`. Returns paginated `PublicReportSummary[]` (`private_item_clues` NEVER joined or returned).
@@ -46,10 +46,10 @@ Base URL (local dev): `http://localhost:3001/api` (proxied via Vite `/api` in de
 - `GET /api/images/:imageId` — Serves image bytes with `X-Content-Type-Options: nosniff`. If `is_private_evidence = 1`, enforces requester is uploader, item owner, or `moderator` (`403` otherwise).
 
 ### 5. Ownership Verification
-- `GET /api/verifications` — Auth required. Lists verification sessions where requester is claimant, lost-item owner, found-item owner, or `moderator` (private prompts, claimant submission notes, and attempt details are withheld from finders and never expose `private_item_clues` secret hashes).
-- `POST /api/verifications` — Auth required (lost-item owner or `moderator`) + CSRF. Initiates or deduplicates an active/verified verification session (`{ lostReportId, foundReportId, submissionNote? }`), logs `audit_logs`, initializes a locked handover (`awaiting_verification`), and emits a deduplicated `verification_required` notification.
-- `POST /api/verifications/:id/attempts` — Auth required (claimant only) + CSRF + rate limit. Evaluates normalized answer against HMAC-hashed `private_item_clues`, enforces `attempt_count < max_attempts` (3), locks & creates `moderation_cases` + moderator notifications on exhaustion, or marks `verified` + unlocks handover & notifies owner/finder on pass.
-- `POST /api/verifications/:id/review` — Moderator only (`requireRole('moderator')`) + CSRF. Body: `{ decision: 'approve' | 'reject', notes }`. Explicitly approves or rejects non-terminal verification sessions, resolves linked moderation cases, notifies claimant/finder, and logs an immutable `audit_logs` record.
+- `GET /api/verifications` — Auth required. Lists verification sessions where requester is claimant, lost-item owner, found-item owner, or `moderator` (private prompts, claimant submission notes, attempt details, and moderator rationale are withheld from finders; moderator rationale is only returned to moderators. Secret clue values/hashes are never returned).
+- `POST /api/verifications` — Auth required (lost-item owner or `moderator`) + CSRF. Initiates or deduplicates an active/approved verification session (`{ lostReportId, foundReportId, submissionNote? }`), sets a seven-day expiry, logs `audit_logs`, initializes a locked handover (`awaiting_verification`), and emits a deduplicated `verification_required` notification.
+- `POST /api/verifications/:id/attempts` — Auth required (claimant only) + CSRF + rate limit. Evaluates normalized answer against HMAC-hashed `private_item_clues`, enforces at most three attempts, and blocks terminal/advanced handovers. A matching clue changes the session to `pending_review`; it does **not** authorize recovery. Exhausted or clue-less cases are escalated and may only be rejected through moderator review. Unresolved sessions expire after seven days.
+- `POST /api/verifications/:id/review` — Moderator only (`requireRole('moderator')`) + CSRF. Body: `{ decision: 'approve' | 'reject', notes }`. Only `pending_review` sessions with an active `awaiting_verification` handover may be approved; escalated sessions can only be rejected. Case participants cannot review, and cancelled, completed, disputed, or expired cases are blocked. Decisions atomically record `reviewed_by_id`, `reviewed_at`, rationale, audit entry, handover history, and participant notifications. Approval leaves the handover awaiting explicit recovery initiation.
 
 ### 6. Notifications
 - `GET /api/notifications` — Auth required. Lists current user's notifications (`?unreadOnly=true&type=...`) including `relatedReportId`, `relatedInvestigationId`, and `unreadCount`.

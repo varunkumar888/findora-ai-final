@@ -122,7 +122,7 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
   });
 
   it('supports verification creation, validation, moderator approval & rejection, clue isolation, and notification triggers', async () => {
-    const { app } = createTestEnv();
+    const { app, db } = createTestEnv();
     const student = await loginAgent(app, 'maya.chen@campus.edu', 'FindoraStudent2026!');
     const finder = await loginAgent(app, 'jordan.patel@campus.edu', 'FindoraFinder2026!');
     const mod = await loginAgent(app, 'mod.safety@campus.edu', 'FindoraMod2026!');
@@ -208,6 +208,19 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       .send({ answers: { q1: '   ' } });
     expect(invalidAttempt.status).toBe(400);
 
+    const matchedEvidence = await student.agent
+      .post(`/api/verifications/${verId}/attempts`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ answers: { q1: 'MAYA-IPAD-2026' } });
+    expect(matchedEvidence.status).toBe(200);
+    expect(matchedEvidence.body.status).toBe('pending_review');
+
+    const bypassHandover = await student.agent
+      .post('/api/handovers')
+      .set('X-CSRF-Token', student.csrf)
+      .send({ verificationSessionId: verId });
+    expect(bypassHandover.status).toBe(409);
+
     // Student cannot self-approve as moderator (403)
     const studentModHack = await student.agent
       .post(`/api/verifications/${verId}/review`)
@@ -222,6 +235,11 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       .send({ decision: 'reject', notes: 'Wait for additional receipt photo proof.' });
     expect(modReject.status).toBe(200);
     expect(modReject.body.status).toBe('rejected');
+    const duplicateReject = await mod.agent
+      .post(`/api/verifications/${verId}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'reject', notes: 'Duplicate decision is forbidden.' });
+    expect(duplicateReject.status).toBe(409);
 
     const stuNotifsAfterReject = await student.agent.get('/api/notifications');
     expect(
@@ -229,6 +247,15 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
         (n: { type: string }) => n.type === 'verification_rejected',
       ),
     ).toBe(true);
+    const claimantRejectedSession = (await student.agent.get('/api/verifications')).body.sessions.find(
+      (s: { id: string }) => s.id === verId,
+    );
+    expect(claimantRejectedSession.reviewNotes).toBeNull();
+    expect(
+      stuNotifsAfterReject.body.notifications.some(
+        (n: { body: string }) => n.body.includes('additional receipt photo proof'),
+      ),
+    ).toBe(false);
 
     // New verification session after rejection -> Moderator approves cleanly -> unlocks recovery!
     const ver2 = await student.agent
@@ -237,6 +264,31 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       .send({ lostReportId: lost.body.report.id, foundReportId: found.body.report.id });
     expect(ver2.status).toBe(201);
     const ver2Id = ver2.body.sessionId as string;
+    db.prepare('UPDATE verification_sessions SET claimant_id = ? WHERE id = ?').run(
+      mod.userId,
+      ver2Id,
+    );
+    const moderatorSelfReview = await mod.agent
+      .post(`/api/verifications/${ver2Id}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'reject', notes: 'Moderators cannot decide their own claim.' });
+    expect(moderatorSelfReview.status).toBe(403);
+    db.prepare('UPDATE verification_sessions SET claimant_id = ? WHERE id = ?').run(
+      student.userId,
+      ver2Id,
+    );
+
+    const approveWithoutEvidence = await mod.agent
+      .post(`/api/verifications/${ver2Id}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'approve', notes: 'Attempt to approve without matched evidence.' });
+    expect(approveWithoutEvidence.status).toBe(409);
+
+    const matchedEvidence2 = await student.agent
+      .post(`/api/verifications/${ver2Id}/attempts`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ answers: { q1: 'MAYA-IPAD-2026' } });
+    expect(matchedEvidence2.body.status).toBe('pending_review');
 
     const modApprove = await mod.agent
       .post(`/api/verifications/${ver2Id}/review`)
@@ -250,11 +302,29 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       (s: { id: string }) => s.id === ver2Id,
     );
     expect(approvedSession.reviewedByName).toBe('Alex Rivera');
-    expect(approvedSession.reviewNotes).toContain('Purchase receipt');
+    expect(approvedSession.reviewNotes).toBeNull();
+    expect(approvedSession.reviewedById).toBe(mod.userId);
+    expect(approvedSession.reviewedAt).toBeTruthy();
+    const moderatorSession = (await mod.agent.get('/api/verifications')).body.sessions.find(
+      (s: { id: string }) => s.id === ver2Id,
+    );
+    expect(moderatorSession.reviewNotes).toContain('Purchase receipt');
+    expect(
+      (await student.agent.get('/api/notifications')).body.notifications.some(
+        (notification: { body: string }) =>
+          notification.body.includes('must approve it before recovery'),
+      ),
+    ).toBe(true);
+
+    const duplicateApproval = await mod.agent
+      .post(`/api/verifications/${ver2Id}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'approve', notes: 'A second approval must not occur.' });
+    expect(duplicateApproval.status).toBe(409);
   });
 
   it('enforces recovery initiation, duplicate checks, state transitions, mutual confirmation, cancellation, and history', async () => {
-    const { app } = createTestEnv();
+    const { app, db } = createTestEnv();
     const student = await loginAgent(app, 'maya.chen@campus.edu', 'FindoraStudent2026!');
     const finder = await loginAgent(app, 'jordan.patel@campus.edu', 'FindoraFinder2026!');
     const mod = await loginAgent(app, 'mod.safety@campus.edu', 'FindoraMod2026!');
@@ -310,22 +380,32 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       .send({ verificationSessionId: p1.verId });
     expect(preVerReq.status).toBe(409);
 
-    // Moderator approves -> status becomes verified, handover awaits request
+    const evidence = await student.agent
+      .post(`/api/verifications/${p1.verId}/attempts`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ answers: { q1: 'COSMOS-99' } });
+    expect(evidence.body.status).toBe('pending_review');
+
+    // Moderator approval is separate from evidence evaluation.
     await mod.agent
       .post(`/api/verifications/${p1.verId}/review`)
       .set('X-CSRF-Token', mod.csrf)
       .send({ decision: 'approve', notes: 'Verified owner proof' });
 
-    // Student initiates recovery -> wait: review set status 'requested' OR lets test a fresh session where blind attempt verified:
-    // Actually let's initiate on an awaiting_verification session via blind pass or review!
-    // Wait: let's check current status on p1 handover:
+    // Approval leaves the handover awaiting explicit claimant initiation.
     const hList1 = await student.agent.get('/api/handovers');
     const h1 = hList1.body.handovers.find(
       (h: { verificationSessionId: string }) => h.verificationSessionId === p1.verId,
     );
     expect(h1).toBeDefined();
 
-    // Duplicate POST /api/handovers rejected with 409 DUPLICATE_RECOVERY since already 'requested'
+    const initiateReq = await student.agent
+      .post('/api/handovers')
+      .set('X-CSRF-Token', student.csrf)
+      .send({ verificationSessionId: p1.verId });
+    expect(initiateReq.status).toBe(201);
+
+    // Duplicate POST /api/handovers rejected with 409 DUPLICATE_RECOVERY.
     const dupReq = await student.agent
       .post('/api/handovers')
       .set('X-CSRF-Token', student.csrf)
@@ -393,6 +473,11 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
       .send({ reason: 'Found item separately at dormitory desk' });
     expect(cancelRes.status).toBe(200);
     expect(cancelRes.body.status).toBe('cancelled');
+    const approveCancelled = await mod.agent
+      .post(`/api/verifications/${p2.verId}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'approve', notes: 'Cancelled handovers must not be approved.' });
+    expect(approveCancelled.status).toBe(409);
 
     // Counterparty finder received handover_cancelled notification
     const finderNotifs = await finder.agent.get('/api/notifications');
@@ -401,5 +486,50 @@ describe('Phase 6 End-to-End Notifications, Verification & Recovery Workflows', 
         (n: { type: string }) => n.type === 'handover_cancelled',
       ),
     ).toBe(true);
+
+    const p3 = await createPair('Disputed');
+    const hList3 = await student.agent.get('/api/handovers');
+    const h3 = hList3.body.handovers.find(
+      (h: { verificationSessionId: string }) => h.verificationSessionId === p3.verId,
+    );
+    const dispute = await student.agent
+      .post(`/api/handovers/${h3.id}/dispute`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ reason: 'Item custody details need moderator investigation.' });
+    expect(dispute.status).toBe(201);
+    const evidenceAfterDispute = await student.agent
+      .post(`/api/verifications/${p3.verId}/attempts`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ answers: { q1: 'COSMOS-99' } });
+    expect(evidenceAfterDispute.status).toBe(409);
+    const approveDisputed = await mod.agent
+      .post(`/api/verifications/${p3.verId}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'approve', notes: 'Disputed cases cannot be approved.' });
+    expect(approveDisputed.status).toBe(409);
+
+    const p4 = await createPair('Expired');
+    const evidenceBeforeExpiry = await student.agent
+      .post(`/api/verifications/${p4.verId}/attempts`)
+      .set('X-CSRF-Token', student.csrf)
+      .send({ answers: { q1: 'COSMOS-99' } });
+    expect(evidenceBeforeExpiry.body.status).toBe('pending_review');
+    db.prepare("UPDATE verification_sessions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(
+      p4.verId,
+    );
+    const approveExpired = await mod.agent
+      .post(`/api/verifications/${p4.verId}/review`)
+      .set('X-CSRF-Token', mod.csrf)
+      .send({ decision: 'approve', notes: 'Expired cases cannot be approved.' });
+    expect(approveExpired.status).toBe(409);
+    const expiredSession = (await student.agent.get('/api/verifications')).body.sessions.find(
+      (s: { id: string }) => s.id === p4.verId,
+    );
+    expect(expiredSession.status).toBe('expired');
+    const handoversAfterExpiry = await student.agent.get('/api/handovers');
+    const expiredHandover = handoversAfterExpiry.body.handovers.find(
+      (h: { verificationSessionId: string }) => h.verificationSessionId === p4.verId,
+    );
+    expect(expiredHandover.status).toBe('cancelled');
   });
 });

@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
-import { loginSchema, passwordResetSchema, signupSchema } from '@findora/shared';
+import {
+  loginSchema,
+  passwordResetConfirmSchema,
+  passwordResetSchema,
+  signupSchema,
+} from '@findora/shared';
 import type { AppConfig } from '../config.js';
 import {
   PREAUTH_CSRF_COOKIE,
@@ -12,23 +16,35 @@ import {
 } from '../middleware/auth.js';
 import { ApiError } from '../middleware/errors.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
+import { defaultLogger } from '../logging/logger.js';
 import {
   generateRandomToken,
   hashPassword,
   sha256Hex,
   verifyPassword,
 } from '../security/crypto.js';
+import { isDemoModeratorAccount } from '../security/demoAccounts.js';
 import { writeAuditLog } from '../services/auditService.js';
-
-const resetConfirmSchema = z.object({
-  token: z.string().min(16),
-  newPassword: z.string().min(8, 'Password must be at least 8 characters'),
-});
+import {
+  isPasswordResetEmailConfigured,
+  PasswordResetEmailError,
+  sendPasswordResetEmail,
+} from '../services/passwordResetEmail.js';
 
 export function createAuthRouter(db: DatabaseSync, config: AppConfig) {
   const router = Router();
   const { requireAuth } = createAuthMiddleware(db, config);
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'auth' });
+  const resetRequestLimiter = createRateLimiter({
+    windowMs: 60 * 60_000,
+    max: 5,
+    keyPrefix: 'password-reset-request',
+  });
+  const resetConfirmLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 10,
+    keyPrefix: 'password-reset-confirm',
+  });
 
   const cookieBase = {
     httpOnly: true,
@@ -129,7 +145,12 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig) {
         }
       | undefined;
 
-    if (!row || !verifyPassword(parsed.password, row.password_hash)) {
+    const isDemoModerator = row ? isDemoModeratorAccount(row) : false;
+    if (
+      !row ||
+      (config.nodeEnv === 'production' && isDemoModerator) ||
+      !verifyPassword(parsed.password, row.password_hash)
+    ) {
       writeAuditLog(db, {
         actorId: row?.id ?? null,
         actorRole: row?.role ?? 'anonymous',
@@ -190,59 +211,138 @@ export function createAuthRouter(db: DatabaseSync, config: AppConfig) {
     });
   });
 
-  router.post('/password-reset/request', authLimiter, (req, res) => {
-    const parsed = passwordResetSchema.parse(req.body);
-    const user = db
-      .prepare('SELECT id FROM users WHERE lower(email) = ? AND deleted_at IS NULL')
-      .get(parsed.email.toLowerCase()) as { id: string } | undefined;
+  router.post(
+    '/password-reset/request',
+    authLimiter,
+    resetRequestLimiter,
+    async (req, res, next) => {
+      try {
+        const parsed = passwordResetSchema.parse(req.body);
+        if (!isPasswordResetEmailConfigured(config)) {
+          throw new ApiError(
+            503,
+            'PASSWORD_RESET_UNAVAILABLE',
+            'Password reset email delivery is not configured. Please contact support.',
+          );
+        }
 
-    if (user) {
-      const rawToken = generateRandomToken(24);
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-      db.prepare(
-        `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
-         VALUES (?, ?, ?, ?)`,
-      ).run(`RST-${crypto.randomUUID()}`, user.id, sha256Hex(rawToken), expiresAt);
-    }
+        const normalizedEmail = parsed.email.toLowerCase();
+        let delivery: { email: string; token: string; tokenHash: string } | null = null;
 
-    res.status(202).json({
-      ok: true,
-      message: 'If an account matches that email, password reset instructions have been staged.',
-    });
-  });
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const user = db
+            .prepare('SELECT id, email FROM users WHERE lower(email) = ? AND deleted_at IS NULL')
+            .get(normalizedEmail) as { id: string; email: string } | undefined;
 
-  router.post('/password-reset/confirm', authLimiter, (req, res) => {
-    const parsed = resetConfirmSchema.parse(req.body);
-    const row = db
-      .prepare(
-        `SELECT id, user_id, expires_at, used_at
-         FROM password_reset_tokens
-         WHERE token_hash = ?`,
-      )
-      .get(sha256Hex(parsed.token)) as
-      | { id: string; user_id: string; expires_at: string; used_at: string | null }
-      | undefined;
+          if (user) {
+            const token = generateRandomToken(32);
+            const tokenHash = sha256Hex(token);
+            const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    if (!row || row.used_at || Date.parse(row.expires_at) <= Date.now()) {
-      throw new ApiError(400, 'INVALID_RESET_TOKEN', 'Reset token is invalid or expired.');
-    }
+            db.prepare(
+              `UPDATE password_reset_tokens
+               SET used_at = datetime('now')
+               WHERE user_id = ? AND used_at IS NULL`,
+            ).run(user.id);
+            db.prepare(
+              `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+               VALUES (?, ?, ?, ?)`,
+            ).run(`RST-${crypto.randomUUID()}`, user.id, tokenHash, expiresAt);
+            delivery = { email: user.email, token, tokenHash };
+          }
 
-    db.exec('BEGIN;');
+          db.exec('COMMIT;');
+        } catch (error) {
+          db.exec('ROLLBACK;');
+          throw error;
+        }
+
+        if (delivery) {
+          try {
+            await sendPasswordResetEmail(config, delivery.email, delivery.token);
+          } catch (error) {
+            try {
+              db.prepare(
+                `UPDATE password_reset_tokens
+                 SET used_at = datetime('now')
+                 WHERE token_hash = ? AND used_at IS NULL`,
+              ).run(delivery.tokenHash);
+            } catch {
+              defaultLogger.error('PASSWORD_RESET_TOKEN_INVALIDATION_FAILED', {
+                metadata: { reason: 'DATABASE_WRITE_FAILED' },
+              });
+            }
+
+            defaultLogger.error('PASSWORD_RESET_EMAIL_DELIVERY_FAILED', {
+              metadata:
+                error instanceof PasswordResetEmailError
+                  ? {
+                      reason: error.code,
+                      ...(error.providerStatus ? { providerStatus: error.providerStatus } : {}),
+                    }
+                  : { reason: 'UNEXPECTED_EMAIL_PROVIDER_ERROR' },
+            });
+          }
+        }
+
+        res.status(202).json({
+          ok: true,
+          message:
+            'If the address belongs to an account and email delivery is available, a password reset link will be sent. This response does not confirm account existence or email delivery.',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post('/password-reset/confirm', authLimiter, resetConfirmLimiter, (req, res) => {
+    const parsed = passwordResetConfirmSchema.parse(req.body);
+    const tokenHash = sha256Hex(parsed.token);
+
+    db.exec('BEGIN IMMEDIATE;');
     try {
-      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-        hashPassword(parsed.newPassword),
-        row.user_id,
-      );
-      db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ?").run(
-        row.id,
-      );
+      const row = db
+        .prepare(
+          `SELECT id, user_id, expires_at, used_at
+           FROM password_reset_tokens
+           WHERE token_hash = ?`,
+        )
+        .get(tokenHash) as
+        | { id: string; user_id: string; expires_at: string; used_at: string | null }
+        | undefined;
+      const expiresAt = row ? Date.parse(row.expires_at) : Number.NaN;
+
+      if (!row || row.used_at || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        throw new ApiError(400, 'INVALID_RESET_TOKEN', 'Reset token is invalid or expired.');
+      }
+
+      const consumed = db
+        .prepare(
+          `UPDATE password_reset_tokens
+           SET used_at = datetime('now')
+           WHERE id = ? AND used_at IS NULL`,
+        )
+        .run(row.id);
+      if (consumed.changes !== 1) {
+        throw new ApiError(400, 'INVALID_RESET_TOKEN', 'Reset token is invalid or expired.');
+      }
+
+      const passwordUpdate = db
+        .prepare('UPDATE users SET password_hash = ? WHERE id = ? AND deleted_at IS NULL')
+        .run(hashPassword(parsed.newPassword), row.user_id);
+      if (passwordUpdate.changes !== 1) {
+        throw new ApiError(400, 'INVALID_RESET_TOKEN', 'Reset token is invalid or expired.');
+      }
+
       db.prepare("UPDATE auth_sessions SET revoked_at = datetime('now') WHERE user_id = ?").run(
         row.user_id,
       );
       db.exec('COMMIT;');
-    } catch (err) {
+    } catch (error) {
       db.exec('ROLLBACK;');
-      throw err;
+      throw error;
     }
 
     res.json({ ok: true });

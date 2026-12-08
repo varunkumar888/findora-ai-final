@@ -33,14 +33,15 @@ All automated SQLite counts filter strictly on `is_demo = 0` (`USR-DEMO-%` and `
 
 ## 3. Latest Verified Synthetic Baseline
 
-- Dataset: 18 queries × 18 candidates, 92 negative candidate pairs
+- Dataset: 18 synthetic queries; 15 with ground-truth matches and 3 hard-negative-only; candidate pool size 18; 92 negative pairs
 - Processing mode: deterministic-local
-- Precision@1: 1.000
-- Precision@3: 0.283
-- Recall@3: 1.000
-- MRR: 1.000
-- False-positive rate at 60: 0
-- Mean latency: 22.78 ms
-- P95 latency: 397 ms
+- Precision@1: 1.000 (15/15 ground-truth queries)
+- Precision@3: 0.283 (15 relevant results / 53 retrieved top-three positions)
+- Recall@3: 1.000 (15/15 ground-truth queries)
+- MRR: 1.000 (15/15 ground-truth queries)
+- False-positive rate at score >= 60: 0/92 negative pairs
+- Mean matching latency: 9.22 ms/query; P95: 159 ms/query
+- One true item was ranked first but flagged low-confidence at score 64; it is included in the low-confidence/false-negative review list.
+- By missing condition: all-present 1 query; missing visual 11; missing both 3. All 15 ground-truth cases ranked their expected item in the top three.
 
-This section is synthetic only and is **not** a real-world pilot result.
+This section is a reproducible synthetic run, not real-world accuracy or a pilot result. The measured latency depends on the local machine and is not a production service-level objective. No real-world labeled dataset has been evaluated.

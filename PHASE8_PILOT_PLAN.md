@@ -30,7 +30,7 @@
 ## 3. External Deployment Blockers & Required Human Decisions
 - **[BLOCKER — NO HOST CREDENTIALS]:** No external cloud account, SSH key, domain name, TLS certificate, or `APP_HMAC_SECRET` production secret is present in this environment. Deployment files/containers will be prepared and verified locally, **not pushed to an external host without explicit credentials and authorization**.
 - **[HUMAN DECISION — CAMPUS ZONE MODEL]:** Current zone names (`eng-quad`, `main-lib`, etc.) are generic campus placeholders; institution approval is required before substituting real building names or official campus branding.
-- **[HUMAN DECISION — EMAIL / PUSH DELIVERY]:** Password reset tokens and notifications persist safely in SQLite without external SMTP or push credentials. Campus leadership must decide whether password resets and high-priority notifications remain in-app/admin-assisted during the small pilot or wire an approved SMTP relay.
+- **[MANUAL CONFIGURATION — RESET EMAIL]:** Password-reset emails can be sent through Resend when `RESEND_API_KEY`, `EMAIL_FROM`, and `APP_BASE_URL` are configured together. Without them, the endpoint fails safely and creates no reset token. Other notifications remain in-app only; campus leadership should decide whether additional email/push delivery is needed.
 - **[HUMAN DECISION — STORAGE SCANNING]:** Malware/antivirus scanning (`ClamAV`) is not installed; pilot admins must decide if uploaded photos require an AV sidecar prior to opening signup beyond pilot participants.
 
 ---

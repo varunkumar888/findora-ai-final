@@ -13,6 +13,7 @@ import { createAuthMiddleware } from '../middleware/auth.js';
 import { ApiError } from '../middleware/errors.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { createNotification, notifyActiveModerators } from '../services/notificationService.js';
+import { expireStaleVerificationSessions } from '../services/verificationExpiry.js';
 
 const disputeSchema = z.object({
   reason: z.string().trim().min(5, 'Describe the dispute reason (min 5 characters)').max(500),
@@ -52,6 +53,7 @@ export function createHandoverRouter(db: DatabaseSync, config: AppConfig) {
   const { requireAuth } = createAuthMiddleware(db, config);
 
   router.get('/', requireAuth, (req, res) => {
+    expireStaleVerificationSessions(db);
     const isMod = req.authUser!.role === 'moderator';
     const rows = db
       .prepare(
@@ -167,6 +169,7 @@ export function createHandoverRouter(db: DatabaseSync, config: AppConfig) {
   // Explicit recovery initiation for an eligible verified session (prevents duplicates)
   router.post('/', requireAuth, (req, res) => {
     const parsed = handoverRequestSchema.parse(req.body);
+    expireStaleVerificationSessions(db);
     const session = db
       .prepare(
         `SELECT vs.*, lr.reporter_id AS lost_owner_id, fr.reporter_id AS found_owner_id,

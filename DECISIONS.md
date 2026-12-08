@@ -1,27 +1,29 @@
 # Findora AI — Architectural Decisions Log
 
+The ADRs below retain decision history, but historical intent is not proof of implementation. Current code uses SQLite only (no PostgreSQL schema parity), optional Gemini description enrichment (not multimodal vision), modular pipeline functions rather than autonomous agents, and no verified manual desktop/mobile audit. Refer to `PROJECT_STATUS.md` for current evidence.
+
 ## ADR-001: Unified TypeScript Full-Stack over Python/FastAPI
 - **Date:** 2026-12-08 (Phase 0)
 - **Context:** The host environment has Node.js `v22.18.0` and npm `10.9.3` installed, whereas Python (`python.exe`, `py.exe`, `python3.exe`) resolves only to inaccessible WindowsApps store stubs and `pip` is absent.
 - **Decision:** Implement the backend in **Node.js 22 + Express + TypeScript** alongside a **React + Vite + TypeScript** frontend in a unified workspace (`apps/api`, `apps/web`, `shared`).
 - **Consequences:** Single-language type safety via shared Zod schemas; zero external Python runtime dependency; immediate local execution and testability.
 
-## ADR-002: Node 22 Built-in `node:sqlite` with PostgreSQL/pgvector Schema Parity
+## ADR-002: Node 22 Built-in `node:sqlite` (PostgreSQL Deferred)
 - **Date:** 2026-12-08 (Phase 0)
 - **Context:** No `DATABASE_URL` or `SUPABASE_URL` is configured, and native C++ addons like `better-sqlite3` often require Python/`node-gyp` to build if prebuilds fail. Node 22 ships `node:sqlite` (`DatabaseSync`) natively.
-- **Decision:** Use `node:sqlite` with WAL mode and strict foreign keys as the active local database engine, while maintaining an equivalent `db/migrations/postgres/001_init.sql` (including `pgvector` + Supabase RLS policies) for cloud PostgreSQL deployment.
-- **Consequences:** Zero-setup local persistence with full relational integrity, plus clean production upgrade path.
+- **Decision:** Use `node:sqlite` with WAL mode and strict foreign keys as the active database engine. A future PostgreSQL port is deferred; no equivalent production schema or upgrade path is currently implemented.
+- **Consequences:** Zero-setup local persistence with relational integrity. Production use of SQLite requires a single API instance and durable storage.
 
-## ADR-003: Real Local CV + Hybrid Retrieval with Optional Gemini Multimodal Upgrade
+## ADR-003: Real Local CV + Hybrid Retrieval with Optional Gemini Description Enrichment
 - **Date:** 2026-12-08 (Phase 0)
 - **Context:** No `GEMINI_API_KEY` or `OPENAI_API_KEY` is currently configured. Rule 3 forbids fake AI responses.
-- **Decision:** Implement real deterministic computer vision (`jimp` pixel decoding, HSV color histograms, 64-bit dHash perceptual hashing, sharpness/brightness scoring), real NLP attribute extraction + TF-IDF/BM25 cosine similarity, and a deterministic Campus Spatial Graph + temporal engine. Add an optional `@google/genai` adapter activated only when `GEMINI_API_KEY` is set, and record the actual execution mode on every `investigations` and `agent_runs` row.
-- **Consequences:** 100% genuine, reproducible matching and agent logs out of the box without API keys, with seamless multimodal LLM enhancement when credentials are supplied.
+- **Decision:** Implement deterministic image features (`jimp` pixel decoding, HSV color histograms, 64-bit dHash, quality scoring), text attribute/TF-IDF features, and a Campus Zone Graph + temporal engine. An optional Gemini adapter may enrich public descriptions when configured; it does not analyze images or approve claims.
+- **Consequences:** Reproducible local matching without API keys. Optional provider behavior requires separately configured credentials and has not been exercised for this release.
 
 ## ADR-004: Explicit Typed State-Machine Orchestrator over Heavy Agent Frameworks
 - **Date:** 2026-12-08 (Phase 0)
 - **Context:** Multi-agent reliability requires deterministic retries, idempotency, schema validation, and fine-grained audit trails in `agent_runs`.
-- **Decision:** Build an explicit TypeScript `InvestigationOrchestrator` coordinating 6 strictly typed agents (`VisionDetective`, `SemanticDetective`, `ContextDetective`, `MatchIntelligenceAgent`, `OwnershipVerificationAgent`, `NotificationAgent`) with Zod input/output contracts, per-agent timeouts, retries, and DB execution logging.
+- **Decision:** Build an explicit TypeScript `InvestigationOrchestrator` coordinating typed analysis and workflow modules with Zod contracts, per-stage timeouts, retries, and persisted execution logging. These modules are not autonomous agents.
 - **Consequences:** Full observability in the AI Detective Workspace with zero opaque framework magic.
 
 ## ADR-005: Missing-Data-Aware Hybrid Scoring Formula
@@ -40,7 +42,7 @@
 - **Date:** 2026-12-08 (Phase 1)
 - **Context:** Generic SaaS templates and uncalibrated "95% Match Probability" badges undermine credibility in investigative AI tools. Additionally, Tailwind CSS v4 CSS Grid layouts can overflow on narrow (`390px`) viewports if grid columns lack `min-w-0`.
 - **Decision:** Adopt an obsidian/cyan/restrained-violet investigative palette (`DESIGN_SYSTEM.md`) with `Space Grotesk` + `Inter` + `JetBrains Mono`, present matching scores explicitly as a non-calibrated `Evidence Match Index (0–100)` with missing-modality weight redistribution, enforce `min-w-0` across all responsive grid tracks, and explicitly badge all synthetic Phase 1 workflows as `Demo Mode`.
-- **Consequences:** Distinctive, trustworthy investigative UX verified at both `1440x900` and `390x844` with zero horizontal overflow.
+- **Consequences:** Distinctive investigative styling and narrow-grid safeguards are implemented. Manual verification at `1440x900` and `390x844` remains outstanding.
 
 ## ADR-008: Step-Scoped Multi-Step Validation & Route Code Splitting
 - **Date:** 2026-12-08 (Phase 2)

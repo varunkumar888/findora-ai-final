@@ -32,6 +32,13 @@
 | `WEB_DIST_DIR` | Path to compiled frontend bundle (`apps/web/dist`) | `../../apps/web/dist` |
 | `GEMINI_API_KEY` | Optional; omit to stay 100% `deterministic-local` (`$0.00` external API cost) | Unset |
 | `VITE_API_BASE_URL` | Optional build-time API origin if frontend and API sit on distinct domains | Empty (relative `/api`) |
+| `RESEND_API_KEY` | Optional Resend API key for password-reset email; configure together with `EMAIL_FROM` and `APP_BASE_URL` | Unset (reset email delivery disabled) |
+| `EMAIL_FROM` | Verified sender address/name used by Resend; configure together with the other reset-email settings | Unset |
+| `APP_BASE_URL` | Frontend origin used to construct reset links; must be HTTPS in production | Unset |
+
+Password-reset delivery stays disabled unless all three email settings are provided. When disabled, the reset-request endpoint responds with a generic `503` and does not create tokens. Configure the Resend sender domain before enabling it. Reset links use a 15-minute, single-use token in the URL fragment; only the token hash is stored, and provider errors are logged without recipient addresses or tokens. Email/push delivery for in-app notifications is not included.
+
+The current auth and pre-auth CSRF cookies use `SameSite=Lax`. When hosting the frontend and API on different sites (for example, their default Vercel and Render hostnames), browsers may omit these cookies on cross-site API `fetch` requests. Use frontend/API hostnames that are same-site, or separately review and test an explicit cross-site cookie configuration without weakening CSRF protections.
 
 ### Secret Rotation Procedure (`APP_HMAC_SECRET`)
 1. Pre-auth CSRF cookies (`findora_csrf_pre`, 1h TTL) are signed with `APP_HMAC_SECRET`; active user sessions (`findora_session`) use `SHA-256` digests and stay valid across secret rotation.

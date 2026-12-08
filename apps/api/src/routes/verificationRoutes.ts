@@ -10,11 +10,17 @@ import { createRateLimiter } from '../middleware/rateLimit.js';
 import { extractNormalizedTokenHashes, hmacNormalizedAnswer } from '../security/crypto.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { createNotification, notifyActiveModerators } from '../services/notificationService.js';
+import {
+  expireStaleVerificationSessions,
+  expireVerificationSessionIfNeeded,
+} from '../services/verificationExpiry.js';
 
 const attemptSchema = z.object({
   answers: z.record(z.string().trim().min(1, 'Answer cannot be empty').max(300)),
   submissionNote: z.string().trim().max(400).optional(),
 });
+
+const VERIFICATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
   const router = Router();
@@ -22,6 +28,7 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
   const attemptLimiter = createRateLimiter({ windowMs: 60_000, max: 15, keyPrefix: 'verify' });
 
   router.get('/', requireAuth, (req, res) => {
+    expireStaleVerificationSessions(db);
     const isMod = req.authUser!.role === 'moderator';
     const rows = db
       .prepare(
@@ -50,8 +57,10 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
       escalation_reason: string | null;
       submission_note: string | null;
       reviewed_by_name: string | null;
+      reviewed_by_id: string | null;
       review_notes: string | null;
       reviewed_at: string | null;
+      expires_at: string;
       clue_id: string | null;
       clue_prompt: string | null;
       created_at: string;
@@ -94,8 +103,10 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
         escalationReason: row.escalation_reason ?? undefined,
         submissionNote: canViewClaimantDetails ? row.submission_note : null,
         reviewedByName: row.reviewed_by_name,
-        reviewNotes: row.review_notes,
+        reviewedById: row.reviewed_by_id,
+        reviewNotes: isMod ? row.review_notes : null,
         reviewedAt: row.reviewed_at,
+        expiresAt: row.expires_at,
         questions:
           canViewClaimantDetails && row.clue_prompt
             ? [
@@ -139,12 +150,14 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
       throw new ApiError(403, 'FORBIDDEN', 'Only the lost-item owner may initiate verification.');
     }
 
+    expireStaleVerificationSessions(db);
+
     // Deduplicate active or already-verified sessions for the same pair
     const existing = db
       .prepare(
         `SELECT id, status FROM verification_sessions
          WHERE lost_report_id = ? AND found_report_id = ? AND claimant_id = ?
-           AND status IN ('pending', 'in_progress', 'verified')
+           AND status IN ('pending', 'in_progress', 'pending_review', 'verified')
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(lost.id, found.id, req.authUser!.id) as { id: string; status: string } | undefined;
@@ -156,13 +169,15 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
 
     const sessionId = `VER-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const handoverId = `HND-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const expiresAt = new Date(Date.now() + VERIFICATION_TTL_MS).toISOString();
 
     db.exec('BEGIN;');
     try {
       db.prepare(
         `INSERT INTO verification_sessions (
-          id, lost_report_id, found_report_id, claimant_id, item_title, status, attempt_count, max_attempts, submission_note
-        ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?)`,
+          id, lost_report_id, found_report_id, claimant_id, item_title, status,
+          attempt_count, max_attempts, submission_note, expires_at
+        ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?, ?)`,
       ).run(
         sessionId,
         lost.id,
@@ -170,6 +185,7 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
         req.authUser!.id,
         lost.title,
         parsed.submissionNote ?? null,
+        expiresAt,
       );
 
       db.prepare(
@@ -220,11 +236,13 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
 
   router.post('/:id/attempts', requireAuth, attemptLimiter, (req, res) => {
     const parsed = attemptSchema.parse(req.body);
+    expireVerificationSessionIfNeeded(db, String(req.params.id ?? ''));
     const session = db
       .prepare(
-        `SELECT vs.*, fr.reporter_id AS found_owner_id
+        `SELECT vs.*, fr.reporter_id AS found_owner_id, h.status AS handover_status
          FROM verification_sessions vs
          JOIN reports fr ON fr.id = vs.found_report_id
+         JOIN handovers h ON h.verification_session_id = vs.id
          WHERE vs.id = ?`,
       )
       .get(String(req.params.id ?? '')) as
@@ -238,6 +256,8 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
           status: string;
           attempt_count: number;
           max_attempts: number;
+          expires_at: string;
+          handover_status: string;
         }
       | undefined;
 
@@ -249,10 +269,24 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
       throw new ApiError(403, 'FORBIDDEN', 'Only the session claimant may submit answers.');
     }
 
+    if (session.status === 'expired') {
+      throw new ApiError(409, 'VERIFICATION_EXPIRED', 'This ownership verification has expired.');
+    }
+
+    if (session.handover_status !== 'awaiting_verification') {
+      throw new ApiError(
+        409,
+        'INVALID_STATE_TRANSITION',
+        'Ownership evidence cannot be submitted after its handover is cancelled, disputed, or otherwise advanced.',
+      );
+    }
+
     if (
       session.status === 'escalated' ||
+      session.status === 'pending_review' ||
       session.status === 'verified' ||
       session.status === 'rejected' ||
+      session.status === 'expired' ||
       session.attempt_count >= session.max_attempts
     ) {
       throw new ApiError(
@@ -283,11 +317,11 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
     }
 
     const nextAttempt = session.attempt_count + 1;
-    let nextStatus = passed ? 'verified' : 'in_progress';
+    let nextStatus = passed ? 'pending_review' : 'in_progress';
     let notes = !clue
       ? 'Submitted for moderator ownership inspection (no automated private clue registered).'
       : passed
-        ? 'Ownership verification matched private clues. Safe campus recovery unlocked.'
+        ? 'Ownership evidence matched private clues and is pending moderator review. This does not authorize item transfer.'
         : `Verification mismatch (${session.max_attempts - nextAttempt} attempt(s) remaining).`;
     let escalationReason: string | null = null;
 
@@ -321,37 +355,42 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
       ).run(`ATT-${crypto.randomUUID()}`, session.id, nextAttempt, passed ? 1 : 0, notes);
 
       if (passed) {
-        db.prepare(
-          `UPDATE handovers SET status = 'scheduled', updated_at = datetime('now')
-           WHERE verification_session_id = ? AND status = 'awaiting_verification'`,
-        ).run(session.id);
-
         createNotification(db, {
           userId: session.claimant_id,
-          type: 'verification_completed',
-          title: `Verification Passed (${session.item_title})`,
-          body: 'Ownership verified. Initiate or schedule your safe campus handover in Recovery.',
-          linkPath: '/recovery',
-          dedupKey: `verified:${session.id}`,
+          type: 'verification_required',
+          title: `Evidence Received — Moderator Review Pending (${session.item_title})`,
+          body: 'Your ownership evidence matched. A campus moderator must approve it before recovery or contact sharing is allowed.',
+          linkPath: '/verification',
+          dedupKey: `review-pending:${session.id}`,
           relatedReportId: session.lost_report_id,
         });
 
         createNotification(db, {
           userId: session.found_owner_id,
-          type: 'verification_completed',
-          title: `Owner Verified for Found Item (${session.item_title})`,
-          body: 'The matched owner passed blind ownership checks. Handover coordination is ready.',
-          linkPath: '/recovery',
-          dedupKey: `verified-finder:${session.id}`,
+          type: 'verification_required',
+          title: `Ownership Claim Awaiting Moderator Review (${session.item_title})`,
+          body: 'A claimant submitted matching ownership evidence. No handover is authorized until a campus moderator decides.',
+          linkPath: '/verification',
+          dedupKey: `review-pending-finder:${session.id}`,
           relatedReportId: session.found_report_id,
+        });
+
+        notifyActiveModerators(db, {
+          type: 'verification_required',
+          title: `Ownership Review Needed (${session.id})`,
+          body: `${session.item_title} has matching evidence and requires an explicit moderator decision before recovery.`,
+          linkPath: '/verification',
+          dedupKey: `ownership-review:${session.id}`,
+          relatedReportId: session.lost_report_id,
         });
 
         writeAuditLog(db, {
           actorId: session.claimant_id,
           actorRole: req.authUser!.role,
-          action: 'VERIFICATION_PASSED',
+          action: 'VERIFICATION_EVIDENCE_MATCHED_PENDING_REVIEW',
           resourceType: 'verification_session',
           resourceId: session.id,
+          metadata: { expiresAt: session.expires_at },
           ipAddress: req.ip,
         });
       } else if (nextStatus === 'escalated') {
@@ -415,46 +454,96 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
   // Authorized moderator explicit review (approve / reject)
   router.post('/:id/review', requireRole('moderator'), (req, res) => {
     const parsed = verificationReviewSchema.parse(req.body);
-    const session = db
-      .prepare(
-        `SELECT vs.*, fr.reporter_id AS found_owner_id
-         FROM verification_sessions vs
-         JOIN reports fr ON fr.id = vs.found_report_id
-         WHERE vs.id = ?`,
-      )
-      .get(String(req.params.id ?? '')) as
-      | {
-          id: string;
-          lost_report_id: string;
-          found_report_id: string;
-          claimant_id: string;
-          found_owner_id: string;
-          item_title: string;
-          status: string;
-        }
-      | undefined;
+    const id = String(req.params.id ?? '');
+    expireVerificationSessionIfNeeded(db, id);
 
-    if (!session) {
-      throw new ApiError(404, 'NOT_FOUND', 'Verification session not found.');
-    }
-
-    if (session.status === 'verified' || session.status === 'rejected') {
-      throw new ApiError(
-        409,
-        'INVALID_STATE_TRANSITION',
-        `Verification session is already in terminal state (${session.status}).`,
-      );
-    }
-
-    const nextStatus = parsed.decision === 'approve' ? 'verified' : 'rejected';
-
-    db.exec('BEGIN;');
+    db.exec('BEGIN IMMEDIATE;');
     try {
-      db.prepare(
-        `UPDATE verification_sessions
-         SET status = ?, reviewed_by_id = ?, review_notes = ?, reviewed_at = datetime('now'), updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(nextStatus, req.authUser!.id, parsed.notes, session.id);
+      const session = db
+        .prepare(
+          `SELECT vs.*, fr.reporter_id AS found_owner_id, lr.reporter_id AS lost_owner_id
+           FROM verification_sessions vs
+           JOIN reports fr ON fr.id = vs.found_report_id
+           JOIN reports lr ON lr.id = vs.lost_report_id
+           WHERE vs.id = ?`,
+        )
+        .get(id) as
+        | {
+            id: string;
+            lost_report_id: string;
+            found_report_id: string;
+            claimant_id: string;
+            found_owner_id: string;
+            lost_owner_id: string;
+            item_title: string;
+            status: string;
+            expires_at: string;
+          }
+        | undefined;
+
+      if (!session) {
+        throw new ApiError(404, 'NOT_FOUND', 'Verification session not found.');
+      }
+
+      if (
+        req.authUser!.id === session.claimant_id ||
+        req.authUser!.id === session.lost_owner_id ||
+        req.authUser!.id === session.found_owner_id
+      ) {
+        throw new ApiError(403, 'FORBIDDEN', 'A case participant cannot review its ownership claim.');
+      }
+
+      if (!Number.isFinite(Date.parse(session.expires_at)) || Date.parse(session.expires_at) <= Date.now()) {
+        throw new ApiError(409, 'VERIFICATION_EXPIRED', 'The ownership verification review period has expired.');
+      }
+
+      const handover = db
+        .prepare('SELECT id, status FROM handovers WHERE verification_session_id = ?')
+        .get(session.id) as { id: string; status: string } | undefined;
+      if (!handover) {
+        throw new ApiError(409, 'INVALID_STATE_TRANSITION', 'No active handover is linked to this verification.');
+      }
+      if (['cancelled', 'completed', 'disputed'].includes(handover.status)) {
+        throw new ApiError(
+          409,
+          'INVALID_STATE_TRANSITION',
+          `A ${handover.status} handover cannot be approved or rejected.`,
+        );
+      }
+
+      const canApprove = session.status === 'pending_review';
+      const canReject = session.status === 'pending_review' || session.status === 'escalated';
+      if (
+        (parsed.decision === 'approve' && !canApprove) ||
+        (parsed.decision === 'reject' && !canReject)
+      ) {
+        throw new ApiError(
+          409,
+          'INVALID_STATE_TRANSITION',
+          'Only matching evidence awaiting moderator review may be approved; escalated evidence may only be rejected.',
+        );
+      }
+
+      if (handover.status !== 'awaiting_verification') {
+        throw new ApiError(
+          409,
+          'INVALID_STATE_TRANSITION',
+          'This handover is not awaiting an ownership decision.',
+        );
+      }
+
+      const nextStatus = parsed.decision === 'approve' ? 'verified' : 'rejected';
+      const updated = db
+        .prepare(
+          `UPDATE verification_sessions
+           SET status = ?, reviewed_by_id = ?, review_notes = ?,
+               reviewed_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ? AND status = ?`,
+        )
+        .run(nextStatus, req.authUser!.id, parsed.notes, session.id, session.status);
+      if (updated.changes !== 1) {
+        throw new ApiError(409, 'INVALID_STATE_TRANSITION', 'This verification was already reviewed.');
+      }
 
       // Update linked open moderation cases cleanly
       db.prepare(
@@ -464,16 +553,11 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
       ).run(req.authUser!.id, parsed.notes, session.id);
 
       if (nextStatus === 'verified') {
-        db.prepare(
-          `UPDATE handovers SET status = 'requested', updated_at = datetime('now')
-           WHERE verification_session_id = ? AND status = 'awaiting_verification'`,
-        ).run(session.id);
-
         createNotification(db, {
           userId: session.claimant_id,
           type: 'verification_completed',
           title: `Moderator Approved Verification (${session.item_title})`,
-          body: `Verification approved (${parsed.notes}). Coordinate your safe handover in Recovery.`,
+          body: 'A campus moderator approved the claim. You may now initiate a safe handover in Recovery.',
           linkPath: '/recovery',
           dedupKey: `mod-approved:${session.id}`,
           relatedReportId: session.lost_report_id,
@@ -483,27 +567,60 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
           userId: session.found_owner_id,
           type: 'verification_completed',
           title: `Ownership Approved by Moderator (${session.item_title})`,
-          body: 'Campus moderation approved the claimant verification. Recovery handover is open.',
+          body: 'Campus moderation approved the claim. The claimant may now initiate recovery.',
           linkPath: '/recovery',
           dedupKey: `mod-approved-finder:${session.id}`,
           relatedReportId: session.found_report_id,
         });
       } else {
-        db.prepare(
-          `UPDATE handovers SET status = 'cancelled', cancelled_by_id = ?, cancellation_reason = ?, updated_at = datetime('now')
-           WHERE verification_session_id = ? AND status IN ('awaiting_verification', 'requested')`,
+        const cancelled = db.prepare(
+          `UPDATE handovers
+           SET status = 'cancelled', cancelled_by_id = ?, cancellation_reason = ?,
+               owner_confirmed = 0, finder_confirmed = 0,
+               contact_consent_owner = 0, contact_consent_finder = 0,
+               updated_at = datetime('now')
+           WHERE verification_session_id = ? AND status = 'awaiting_verification'`,
         ).run(req.authUser!.id, `Verification rejected by moderator: ${parsed.notes}`, session.id);
+        if (cancelled.changes !== 1) {
+          throw new ApiError(409, 'INVALID_STATE_TRANSITION', 'The linked handover could not be rejected.');
+        }
+
+        createNotification(db, {
+          userId: session.found_owner_id,
+          type: 'verification_rejected',
+          title: `Ownership Claim Rejected (${session.item_title})`,
+          body: 'A moderator rejected the ownership claim. Contact campus support if you need more information.',
+          linkPath: '/verification',
+          dedupKey: `mod-rejected-finder:${session.id}`,
+          relatedReportId: session.found_report_id,
+        });
 
         createNotification(db, {
           userId: session.claimant_id,
           type: 'verification_rejected',
           title: `Verification Rejected (${session.item_title})`,
-          body: `Moderator decision: ${parsed.notes}`,
+          body: 'A moderator rejected the ownership claim. Contact campus support if you need more information.',
           linkPath: '/verification',
           dedupKey: `mod-rejected:${session.id}`,
           relatedReportId: session.lost_report_id,
         });
       }
+
+      db.prepare(
+        `INSERT INTO handover_events (
+          id, handover_id, actor_id, actor_role, event_type, from_status, to_status, detail
+        ) VALUES (?, ?, ?, 'moderator', ?, ?, ?, ?)`,
+      ).run(
+        `HEVT-${crypto.randomUUID()}`,
+        handover.id,
+        req.authUser!.id,
+        nextStatus === 'verified' ? 'VERIFICATION_MODERATOR_APPROVED' : 'VERIFICATION_MODERATOR_REJECTED',
+        handover.status,
+        nextStatus === 'verified' ? handover.status : 'cancelled',
+        nextStatus === 'verified'
+          ? 'Moderator approved the ownership claim.'
+          : 'Moderator rejected the ownership claim.',
+      );
 
       writeAuditLog(db, {
         actorId: req.authUser!.id,
@@ -526,8 +643,8 @@ export function createVerificationRouter(db: DatabaseSync, config: AppConfig) {
 
     res.json({
       ok: true,
-      id: session.id,
-      status: nextStatus,
+      id,
+      status: parsed.decision === 'approve' ? 'verified' : 'rejected',
       reviewNotes: parsed.notes,
     });
   });

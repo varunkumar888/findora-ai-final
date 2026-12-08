@@ -30,7 +30,7 @@ interface NavItem {
 export function AppShell({ children }: { children: ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
-  const { user } = useAuth();
+  const { user, error: authError, refreshSession } = useAuth();
 
   const notifBadgeQuery = useQuery({
     queryKey: ['notifications', user?.id],
@@ -146,6 +146,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                   : 'Unauthenticated guest — sign in for persistent actions'}
               </p>
             </div>
+
           </div>
         </aside>
 
@@ -244,6 +245,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           </main>
         </div>
       </div>
+      {authError ? (
+        <div
+          role="alert"
+          className="fixed inset-x-3 bottom-3 z-50 mx-auto flex max-w-xl items-center justify-between gap-3 rounded-xl border border-rose-400/35 bg-[#160F1B] px-4 py-3 text-xs text-rose-100 shadow-xl sm:inset-x-auto sm:right-5"
+        >
+          <span>Session status unavailable: {authError}</span>
+          <button
+            type="button"
+            onClick={() => void refreshSession()}
+            className="shrink-0 rounded-md border border-rose-300/30 px-2.5 py-1.5 font-semibold hover:bg-rose-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

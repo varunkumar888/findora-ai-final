@@ -7,9 +7,14 @@ import {
   hashPassword,
   hmacNormalizedAnswer,
 } from '../security/crypto.js';
+import { DEMO_MODERATOR_EMAIL, DEMO_MODERATOR_USER_ID } from '../security/demoAccounts.js';
 import { runInvestigationPipeline } from '../ai/investigationService.js';
 
 export function seedDemoDatabase(db: DatabaseSync, config: AppConfig) {
+  if (config.nodeEnv === 'production') {
+    throw new Error('SECURITY_CONFIG_ERROR: Demo data seeding is forbidden in production.');
+  }
+
   const existingUsers = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
   if (existingUsers.cnt > 0) {
     return { seeded: false };
@@ -39,8 +44,8 @@ export function seedDemoDatabase(db: DatabaseSync, config: AppConfig) {
       'STU-2026-901',
     );
     insertUser.run(
-      'USR-DEMO-MOD',
-      'mod.safety@campus.edu',
+      DEMO_MODERATOR_USER_ID,
+      DEMO_MODERATOR_EMAIL,
       hashPassword('FindoraMod2026!'),
       'Alex Rivera',
       'moderator',
@@ -196,14 +201,17 @@ export function seedDemoDatabase(db: DatabaseSync, config: AppConfig) {
     );
 
     db.prepare(
-      `INSERT INTO verification_sessions (id, lost_report_id, found_report_id, claimant_id, item_title, status, attempt_count, max_attempts)
-       VALUES (?, ?, ?, ?, ?, 'pending', 0, 3)`,
+      `INSERT INTO verification_sessions (
+         id, lost_report_id, found_report_id, claimant_id, item_title, status,
+         attempt_count, max_attempts, expires_at
+       ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 3, ?)`,
     ).run(
       'VER-DEMO-901',
       'RPT-DEMO-L419',
       'RPT-DEMO-F901',
       'USR-DEMO-STUDENT',
       'Sony WH-1000XM5 Matte Black Headphones',
+      new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     );
 
     db.prepare(

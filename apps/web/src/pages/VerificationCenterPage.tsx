@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
@@ -80,6 +80,12 @@ export function VerificationCenterPage() {
     resolver: zodResolver(verificationReviewSchema),
     defaultValues: { decision: 'approve', notes: '' },
   });
+
+  useEffect(() => {
+    if (session?.status === 'escalated') {
+      reviewForm.setValue('decision', 'reject');
+    }
+  }, [reviewForm, session?.id, session?.status]);
 
   const reviewMutation = useMutation({
     mutationFn: (input: { sessionId: string; data: VerificationReviewInput }) =>
@@ -195,7 +201,9 @@ export function VerificationCenterPage() {
               const statusColor =
                 vs.status === 'verified'
                   ? 'border-emerald-400/30 bg-emerald-500/12 text-emerald-300'
-                  : vs.status === 'escalated' || vs.status === 'rejected'
+                  : vs.status === 'pending_review'
+                    ? 'border-violet-400/30 bg-violet-500/12 text-violet-200'
+                    : vs.status === 'escalated' || vs.status === 'rejected' || vs.status === 'expired'
                     ? 'border-rose-400/30 bg-rose-500/12 text-rose-300'
                     : 'border-amber-400/30 bg-amber-500/12 text-amber-300';
               return (
@@ -220,7 +228,7 @@ export function VerificationCenterPage() {
                     <span
                       className={`rounded border px-2 py-0.5 text-[10px] font-medium uppercase ${statusColor}`}
                     >
-                      {vs.status.replace('_', ' ')}
+                      {vs.status.replace(/_/g, ' ')}
                     </span>
                   </div>
                   <h2 className="font-display mt-1.5 text-sm font-semibold text-slate-100">
@@ -277,6 +285,23 @@ export function VerificationCenterPage() {
                     </div>
                   </div>
                 </div>
+              ) : session.status === 'pending_review' ? (
+                <div className="mt-5 rounded-xl border border-violet-400/30 bg-violet-500/10 p-5">
+                  <div className="flex items-start gap-3">
+                    <UserCheck
+                      className="mt-0.5 h-5 w-5 shrink-0 text-violet-300"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <h3 className="font-display text-base font-semibold text-violet-200">
+                        Evidence Matched — Moderator Approval Required
+                      </h3>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                        Evidence matching is not permission to take possession. A campus moderator must approve the claim before recovery or contact sharing is unlocked.
+                      </p>
+                    </div>
+                  </div>
+                </div>
               ) : session.status === 'rejected' ? (
                 <div
                   role="alert"
@@ -296,6 +321,15 @@ export function VerificationCenterPage() {
                       </p>
                     </div>
                   </div>
+                </div>
+              ) : session.status === 'expired' ? (
+                <div role="alert" className="mt-5 rounded-xl border border-rose-500/35 bg-rose-500/10 p-5">
+                  <h3 className="font-display text-base font-semibold text-rose-200">
+                    Verification Expired
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-rose-100/85">
+                    The seven-day review period ended. This claim cannot be approved; start a new verification request if appropriate.
+                  </p>
                 </div>
               ) : session.status === 'escalated' || session.attemptCount >= session.maxAttempts ? (
                 <div
@@ -416,15 +450,20 @@ export function VerificationCenterPage() {
 
               {/* Authorized Moderator Decision Console */}
               {user?.role === 'moderator' &&
-              session.status !== 'verified' &&
-              session.status !== 'rejected' ? (
+              (session.status === 'pending_review' || session.status === 'escalated') &&
+              user.id !== session.claimantId &&
+              user.id !== session.lostOwnerId &&
+              user.id !== session.foundOwnerId ? (
                 <div className="mt-6 rounded-xl border border-violet-400/30 bg-violet-500/8 p-5">
                   <div className="flex items-center gap-2 text-sm font-semibold text-violet-200">
                     <UserCheck className="h-4 w-4 text-violet-300" aria-hidden="true" />
                     <h3 className="font-display">Authorized Moderator Verification Decision</h3>
                   </div>
                   <p className="mt-1 text-xs text-slate-300">
-                    Review claimant attempts and approve or reject this verification session. Decisions write to the immutable audit log and notify the claimant.
+                    {session.status === 'pending_review'
+                      ? 'Matching evidence is not authorization. Review the submitted evidence and record an approval or rejection.'
+                      : 'This case was escalated without a successful clue match. It may be rejected here, but cannot be approved without matching evidence.'}
+                    {' '}Decisions are recorded in the audit history and notify both participants.
                   </p>
                   {session.submissionNote ? (
                     <p className="mt-2 rounded border border-slate-800 bg-[#090E1A] px-3 py-2 text-xs text-slate-300">
@@ -451,7 +490,9 @@ export function VerificationCenterPage() {
                         className={INPUT_CLASSES}
                         {...reviewForm.register('decision')}
                       >
-                        <option value="approve">Approve Verification (Unlock Recovery)</option>
+                        <option value="approve" disabled={session.status !== 'pending_review'}>
+                          Approve Verification (Unlock Recovery)
+                        </option>
                         <option value="reject">Reject Verification (Deny Claim)</option>
                       </select>
                     </FormField>

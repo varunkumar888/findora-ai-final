@@ -111,7 +111,15 @@ export interface CandidateMatchDetail {
   conflictingSignals: EvidenceSignal[];
   missingInformation: string[];
   recommendedAction: string;
-  verificationStatus: 'not_started' | 'pending' | 'in_progress' | 'verified' | 'rejected' | 'escalated';
+  verificationStatus:
+    | 'not_started'
+    | 'pending'
+    | 'in_progress'
+    | 'pending_review'
+    | 'verified'
+    | 'rejected'
+    | 'escalated'
+    | 'expired';
   isDemo: boolean;
   updatedAt: string;
 }
@@ -164,6 +172,7 @@ export type NotificationType =
   | 'verification_required'
   | 'verification_completed'
   | 'verification_rejected'
+  | 'verification_expired'
   | 'handover_scheduled'
   | 'handover_cancelled'
   | 'recovery_confirmed'
@@ -202,7 +211,7 @@ export interface VerificationSession {
   id: string;
   candidateMatchId: string;
   itemTitle: string;
-  status: 'pending' | 'in_progress' | 'verified' | 'rejected' | 'escalated';
+  status: 'pending' | 'in_progress' | 'pending_review' | 'verified' | 'rejected' | 'escalated' | 'expired';
   attemptCount: number;
   maxAttempts: number;
   highValueRequiresModerator: boolean;
@@ -232,14 +241,16 @@ export interface ApiVerificationSession {
   lostOwnerId: string;
   foundOwnerId: string;
   itemTitle: string;
-  status: 'pending' | 'in_progress' | 'verified' | 'rejected' | 'escalated';
+  status: 'pending' | 'in_progress' | 'pending_review' | 'verified' | 'rejected' | 'escalated' | 'expired';
   attemptCount: number;
   maxAttempts: number;
   escalationReason?: string;
   submissionNote?: string | null;
   reviewedByName?: string | null;
+  reviewedById?: string | null;
   reviewNotes?: string | null;
   reviewedAt?: string | null;
+  expiresAt: string;
   questions: ApiVerificationQuestion[];
   attempts: ApiVerificationAttempt[];
   createdAt: string;
@@ -407,7 +418,15 @@ export interface ExplainableCandidateMatch {
   whyRankedHigh: string;
   needsHumanVerification: string;
   recommendedAction: string;
-  verificationStatus: 'not_started' | 'pending' | 'in_progress' | 'verified' | 'rejected' | 'escalated';
+  verificationStatus:
+    | 'not_started'
+    | 'pending'
+    | 'in_progress'
+    | 'pending_review'
+    | 'verified'
+    | 'rejected'
+    | 'escalated'
+    | 'expired';
   processingMode: ProcessingMode;
   isDemo: boolean;
   updatedAt: string;

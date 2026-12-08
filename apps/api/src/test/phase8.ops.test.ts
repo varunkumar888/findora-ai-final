@@ -123,7 +123,7 @@ describe('Phase 8 Pilot Operations, Backup/Restore, Evaluation Harness & Aggrega
     });
     expect(restore.ok).toBe(true);
     expect(restore.integrityOk).toBe(true);
-    expect(restore.migrationVersion).toBe(4);
+    expect(restore.migrationVersion).toBe(5);
     expect(restore.restoredUploadsCount).toBe(1);
     expect(restore.counts.reports).toBeGreaterThanOrEqual(7);
   });

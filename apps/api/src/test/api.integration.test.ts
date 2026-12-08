@@ -29,7 +29,7 @@ beforeAll(() => {
 
   db = openDatabase(dbPath);
   const first = runMigrations(db);
-  expect(first.currentVersion).toBe(4);
+  expect(first.currentVersion).toBe(5);
   // Verify migration repeatability (idempotent)
   const second = runMigrations(db);
   expect(second.applied).toHaveLength(0);
@@ -323,7 +323,34 @@ describe('Findora AI Phase 3 Backend Integration & Security Suite', () => {
       .send({ answers: { q1: 'AL-2026' } });
     expect(passAttempt.status).toBe(200);
     expect(passAttempt.body.passed).toBe(true);
-    expect(passAttempt.body.status).toBe('verified');
+    expect(passAttempt.body.status).toBe('pending_review');
+
+    const bypassRecovery = await ownerAgent
+      .post('/api/handovers')
+      .set('X-CSRF-Token', ownerCsrf)
+      .send({ verificationSessionId: passSessionId });
+    expect(bypassRecovery.status).toBe(409);
+
+    const moderatorAgent = request.agent(app);
+    const moderatorCsrf = await getCsrf(moderatorAgent);
+    const moderatorLogin = await moderatorAgent
+      .post('/api/auth/login')
+      .set('X-CSRF-Token', moderatorCsrf)
+      .send({ email: 'mod.safety@campus.edu', password: 'FindoraMod2026!' });
+    expect(moderatorLogin.status).toBe(200);
+
+    const moderatorApproval = await moderatorAgent
+      .post(`/api/verifications/${passSessionId}/review`)
+      .set('X-CSRF-Token', moderatorLogin.body.csrfToken)
+      .send({ decision: 'approve', notes: 'Independent ownership evidence review passed.' });
+    expect(moderatorApproval.status).toBe(200);
+    expect(moderatorApproval.body.status).toBe('verified');
+
+    const recoveryRequest = await ownerAgent
+      .post('/api/handovers')
+      .set('X-CSRF-Token', ownerCsrf)
+      .send({ verificationSessionId: passSessionId });
+    expect(recoveryRequest.status).toBe(201);
 
     const handoversRes = await ownerAgent.get('/api/handovers');
     const handover = handoversRes.body.handovers.find(

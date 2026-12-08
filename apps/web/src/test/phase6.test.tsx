@@ -43,6 +43,21 @@ afterEach(() => {
 });
 
 describe('Phase 6 Connected Workflow Frontend Tests', () => {
+  it('surfaces API session-check failures instead of presenting them as ordinary sign-out', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: { code: 'DB_ERROR', message: 'API unavailable' } }), {
+          status: 503,
+        }),
+      ),
+    );
+
+    renderPage(<NotificationsPage />, '/notifications');
+    expect(await screen.findByText(/Session status unavailable: API unavailable/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Retry/i })).toBeInTheDocument();
+  });
+
   it('NotificationsPage displays error retry state cleanly on API failure', async () => {
     vi.stubGlobal(
       'fetch',
@@ -70,7 +85,7 @@ describe('Phase 6 Connected Workflow Frontend Tests', () => {
 
   it('VerificationCenterPage allows moderator approval and updates verification status + history', async () => {
     const user = userEvent.setup();
-    let status = 'escalated';
+    let status = 'pending_review';
     let reviewNotes: string | null = null;
     let reviewedByName: string | null = null;
     const reviewCalls: string[] = [];
@@ -111,9 +126,9 @@ describe('Phase 6 Connected Workflow Frontend Tests', () => {
                   foundOwnerId: 'USR-FND-1',
                   itemTitle: 'Dell XPS 13 Laptop',
                   status,
-                  attemptCount: 3,
+                  attemptCount: 1,
                   maxAttempts: 3,
-                  escalationReason: '3 failed guesses',
+                  escalationReason: null,
                   reviewedByName,
                   reviewNotes,
                   questions: [],

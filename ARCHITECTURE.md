@@ -1,7 +1,7 @@
 # Findora AI — System Architecture
 
 ## 1. Architectural Overview
-Findora AI uses a **modular monorepo** structured around a shared TypeScript domain contract (`shared/`), a React + Vite frontend (`apps/web/`), and a Node.js 22 + Express + TypeScript backend (`apps/api/`).
+Findora AI uses a **modular monorepo** structured around a shared TypeScript domain contract (`shared/`), a React + Vite frontend (`apps/web/`), and a Node.js 22 + Express + TypeScript backend (`apps/api/`). SQLite with WAL is the implemented database; PostgreSQL parity is not present.
 
 ```
 +-----------------------------------------------------------------------+
@@ -26,15 +26,15 @@ Findora AI uses a **modular monorepo** structured around a shared TypeScript dom
         +-------------+-------------+-------------+-------------+
         v             v             v             v             v
   [Vision       [Semantic     [Context      [Match        [Verification
-   Detective]    Detective]    Detective]    Intelligence] & Notification]
+   analysis]     analysis]     analysis]     ranking]      & Notification]
         |             |             |             |             |
         +-------------+-------------+-------------+-------------+
                                     |
                                     v
 +-----------------------------------------------------------------------+
-|                    Data Layer (SQLite / Postgres Parity)              |
-|  Node 22 `node:sqlite` (WAL, FK ON) + `db/migrations/postgres/`       |
-|  18 Normalized Domain Tables + Auth Sessions + Vector JSON/pgvector   |
+|  Data Layer (SQLite)                                                     |
+|  Node 22 `node:sqlite` (WAL, FK ON) + transactional SQL migrations        |
+|  Reports, Auth, Matching, Verification, Moderation & Recovery data        |
 +-----------------------------------------------------------------------+
 ```
 
@@ -65,7 +65,7 @@ Single-source-of-truth SQLite database (`node:sqlite`, `PRAGMA foreign_keys = ON
 - `reports` (id, reporter_id, report_type [`lost` | `found`], title, category, description, color, brand, model, distinguishing_features_json, event_at, campus_zone_id, location_detail_redacted, custody_status, handover_preference, contact_preference, status, is_demo, created_at, updated_at, deleted_at)
 - `report_images` (id, report_id, uploader_id, storage_key, mime_type, size_bytes, sha256, is_private_evidence, created_at)
 - `private_item_clues` (id, report_id, owner_id, clue_prompt, answer_hash, keywords_hmac_json, created_at) — **strictly server-only; never returned to public or finder endpoints**
-- `verification_sessions` (id, lost_report_id, found_report_id, claimant_id, item_title, status, attempt_count, max_attempts, escalation_reason, created_at, updated_at)
+- `verification_sessions` (id, lost_report_id, found_report_id, claimant_id, item_title, status [`pending`, `in_progress`, `pending_review`, `verified`, `rejected`, `escalated`, `expired`], attempt_count, max_attempts, expires_at, submission_note, reviewed_by_id, review_notes, reviewed_at, created_at, updated_at)
 - `verification_attempts` (id, session_id, attempt_number, passed, evaluator_notes, created_at)
 - `notifications` (id, user_id, type, title, body, link_path, is_read, dedup_key, is_demo, created_at)
 - `handovers` (id, verification_session_id, owner_id, finder_id, item_title, campus_safe_spot, scheduled_window, status, owner_confirmed, finder_confirmed, contact_consent_owner, contact_consent_finder, dispute_reason, created_at, updated_at)
@@ -90,10 +90,15 @@ Single-source-of-truth SQLite database (`node:sqlite`, `PRAGMA foreign_keys = ON
 - Rebuilds `handovers` with explicit recovery lifecycle states (`awaiting_verification`, `requested`, `scheduled`, `awaiting_confirmation`, `completed`, `cancelled`, `disputed`), `proposed_notes`, `cancelled_by_id`, and `cancellation_reason`.
 - Adds `handover_events` (`id`, `handover_id`, `actor_id`, `actor_role`, `event_type`, `from_status`, `to_status`, `detail`, `created_at`) for immutable recovery timeline auditing.
 
+### Phase 9 Mandatory Moderator Approval (`apps/api/src/db/migrations/005_mandatory_moderator_approval.sql`)
+- Rebuilds `verification_sessions` with `pending_review` and `expired` states plus a seven-day `expires_at`.
+- Migrates legacy auto-verified active claims back to moderator review and locks associated handovers; unsubstantiated legacy approvals are escalated and cannot be approved. Completed/cancelled/disputed history is retained.
+- A clue match only enters `pending_review`. Only a moderator can approve it; only an approved (`verified`) session can initiate recovery. Rejections, expiry, cancellation, and disputes do not authorize handover.
+
 ## 4. Security & Privacy Architecture
 - **Zero-Trust Untrusted Input:** Report text and OCR/vision strings are never concatenated directly into system prompts; if Gemini is active, inputs are delimited and validated against strict Zod schemas.
 - **Clue Isolation:** `private_item_clues` are encrypted/hashed or stored separately and filtered at the repository layer so neither finders nor public report endpoints can read them.
-- **Anti-Bruteforce Verification:** Max 3 verification attempts per session; failed attempts trigger cooldown + automatic `moderation_cases` escalation for high-value items.
-- **PII Redaction:** Contact details and exact custody/dorm room details remain hidden until `verification_sessions.status === 'verified'` AND both parties consent to handover.
+- **Anti-Bruteforce Verification:** Max 3 verification attempts per session; failed attempts can escalate to moderation. A successful clue match remains `pending_review`; AI and clues never authorize possession.
+- **PII Redaction:** Contact details remain hidden until a moderator-approved `verification_sessions.status === 'verified'` AND both parties consent to handover.
 - **Upload Hardening:** Magic-byte validation, max 5 MB, max 4 images/report, UUID storage keys outside web root, EXIF/XMP stripping via `jimp` / WebP RIFF scrubbing, canonical `storageRoot + path.sep` containment check + orphan cleanup, private authenticated image endpoint `/api/images/:imageId`.
 - **Production Guards:** Enforced strong `APP_HMAC_SECRET` (`>= 32` chars) & `SEED_DEMO_DATA=false` defaults when `NODE_ENV=production`, strict `is_demo` isolation in `candidate_retrieval`, rate-limiter stale-IP pruning, and `SIGINT`/`SIGTERM` graceful shutdown.

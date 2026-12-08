@@ -25,11 +25,12 @@ Welcome to the Findora AI Campus Lost & Found Pilot. This guide explains how to 
 
 ## 5. Ownership Verification (`/verification`)
 - Answer the blind prompt(s) without seeing stored secret values. You have **3 attempts**; 3 mismatches automatically lock and escalate the claim to Campus Moderators.
-- Moderators may also review submitted notes/receipts and approve or reject claims.
+- A matching clue changes the status to **pending moderator review**. A correct answer is evidence, not permission to possess the item. Only an independent moderator may approve the claim.
+- Verification sessions expire after **7 days**. Expired, rejected, cancelled, or disputed cases cannot proceed to handover.
 
 ## 6. Notifications (`/notifications`) & Safe Recovery (`/recovery`)
 - Notifications alert you when matches appear, verification is approved/rejected, or recovery schedules change. Email/push notifications are not enabled in this pilot—check **Notifications** inside the app.
-- Once verification shows **`verified`**, open **Recovery Handover (`/recovery`)**:
+- After a moderator approves and verification shows **`verified`**, open **Recovery Handover (`/recovery`)**:
   1. Initiate or propose a **public campus safe handover spot** and time window.
   2. Optionally check **consent to share email** (emails remain masked until **both** owner and finder explicitly consent).
   3. After meeting safely, **both owner and finder** must click confirmation (`Owner Receipt` / `Finder Handover`) to mark the recovery `completed`.

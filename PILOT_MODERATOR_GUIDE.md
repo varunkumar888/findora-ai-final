@@ -18,11 +18,12 @@ This guide governs authorized `moderator` actions during the controlled campus p
 
 ## 3. Ownership Verification Approval & Rejection (`/verification`)
 1. Open **Verification Center (`/verification`)** signed in as a moderator.
-2. Review escalated or in-progress verification sessions, attempt count, and claimant notes (`submissionNote`).
-3. Verify offline custody evidence (e.g., matching purchase invoice or physical asset tag at campus desk) if escalated after 3 failed attempts.
+2. Review sessions in `pending_review`, attempt history, seven-day expiry, and claimant notes (`submissionNote`). A matching clue is evidence to inspect, not authorization.
+3. Independently validate the claim using available custody evidence. Do not review a case in which you are a participant. Escalated sessions have no successful clue match and may be rejected but cannot be approved.
 4. Use **Authorized Moderator Verification Decision**:
-   - Select **Approve Verification** + detailed audit rationale (`>= 5` chars) -> sets status `verified`, resolves open verification case, unlocks recovery (`requested`), notifies both owner and finder.
-   - Select **Reject Verification** + clear reason -> sets status `rejected`, cancels pending handover, notifies claimant.
+   - Approve only a non-expired `pending_review` session with a live handover in `awaiting_verification`; include a rationale (`>= 5` chars). The system records reviewer, decision, timestamp, rationale, audit event, and participant notifications. The claimant must still initiate recovery.
+   - Reject with a clear reason -> sets status `rejected`, cancels the pending handover, clears contact/confirmation consent, and notifies both parties.
+   - Expired, cancelled, completed, or disputed cases cannot be approved. Expiry is seven days from session creation; do not extend it by changing the database.
 
 ## 4. Handling Disputes & Non-Matching Reports
 - **Handover Disputes:** When an owner or finder files a dispute (`POST /api/handovers/:id/dispute`), handover transitions to `disputed` and creates a high-severity moderation case. Contact parties separately via campus desk protocol before resolving the case on `/moderator`.

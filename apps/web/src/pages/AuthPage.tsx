@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import {
@@ -14,9 +14,11 @@ import {
 import {
   loginSchema,
   passwordResetSchema,
+  passwordResetConfirmSchema,
   signupSchema,
   type LoginInput,
   type PasswordResetInput,
+  type PasswordResetConfirmInput,
   type SignupInput,
 } from '@findora/shared';
 import { AppShell } from '../components/layout/AppShell';
@@ -25,10 +27,12 @@ import { ErrorNotice } from '../components/ui/StateViews';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError, apiRequest } from '../lib/apiClient';
 
-type AuthTab = 'login' | 'signup' | 'reset';
+type AuthTab = 'login' | 'signup' | 'reset' | 'confirmReset';
 
 export function AuthPage() {
-  const [tab, setTab] = useState<AuthTab>('login');
+  const location = useLocation();
+  const resetTokenFromHash = new URLSearchParams(location.hash.slice(1)).get('resetToken') ?? '';
+  const [tab, setTab] = useState<AuthTab>(resetTokenFromHash ? 'confirmReset' : 'login');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [serverError, setServerError] = useState<string | null>(null);
   const { user, loading, login, signup, logout } = useAuth();
@@ -54,6 +58,23 @@ export function AuthPage() {
     resolver: zodResolver(passwordResetSchema),
     defaultValues: { email: '' },
   });
+
+  const confirmResetForm = useForm<PasswordResetConfirmInput>({
+    resolver: zodResolver(passwordResetConfirmSchema),
+    defaultValues: { token: resetTokenFromHash, newPassword: '' },
+  });
+  const resetConfirmFormValues = confirmResetForm.reset;
+
+  useEffect(() => {
+    if (!resetTokenFromHash) return;
+    setTab('confirmReset');
+    resetConfirmFormValues({ token: resetTokenFromHash, newPassword: '' });
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${location.pathname}${location.search}`,
+    );
+  }, [location.pathname, location.search, resetConfirmFormValues, resetTokenFromHash]);
 
   const onLogin = async (data: LoginInput) => {
     setServerError(null);
@@ -97,6 +118,24 @@ export function AuthPage() {
     }
   };
 
+  const onConfirmReset = async (data: PasswordResetConfirmInput) => {
+    setServerError(null);
+    setStatusMessage(null);
+    try {
+      await apiRequest<{ ok: boolean }>('/api/auth/password-reset/confirm', {
+        method: 'POST',
+        body: JSON.stringify(data),
+      });
+      setTab('login');
+      confirmResetForm.reset({ token: '', newPassword: '' });
+      setStatusMessage('Your password has been reset. Sign in with your new password.');
+    } catch (err) {
+      setServerError(
+        err instanceof ApiClientError ? err.message : 'Unable to reset your password.',
+      );
+    }
+  };
+
   const quickLoginDemo = async (email: string, password: string) => {
     loginForm.setValue('email', email);
     loginForm.setValue('password', password);
@@ -129,6 +168,9 @@ export function AuthPage() {
                   { id: 'login', label: 'Sign In', icon: LogIn },
                   { id: 'signup', label: 'Create Account', icon: UserPlus },
                   { id: 'reset', label: 'Recover Password', icon: KeyRound },
+                  ...(resetTokenFromHash
+                    ? [{ id: 'confirmReset' as const, label: 'Set New Password', icon: KeyRound }]
+                    : []),
                 ] as const
               ).map((item) => {
                 const Icon = item.icon;
@@ -159,7 +201,16 @@ export function AuthPage() {
 
             {serverError ? (
               <div className="mb-5">
-                <ErrorNotice title="Authentication Failed" message={serverError} />
+                <ErrorNotice
+                  title={
+                    tab === 'reset'
+                      ? 'Password Reset Unavailable'
+                      : tab === 'confirmReset'
+                        ? 'Password Reset Failed'
+                        : 'Authentication Failed'
+                  }
+                  message={serverError}
+                />
               </div>
             ) : null}
 
@@ -306,6 +357,9 @@ export function AuthPage() {
 
             {tab === 'reset' ? (
               <form onSubmit={resetForm.handleSubmit(onReset)} className="space-y-4" noValidate>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  If the address belongs to an account, a reset link may be sent. This page cannot confirm account existence or email delivery.
+                </p>
                 <FormField
                   label="Registered Campus Email"
                   htmlFor="reset-email"
@@ -325,7 +379,42 @@ export function AuthPage() {
                   disabled={resetForm.formState.isSubmitting}
                   className="w-full rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-4 py-2.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-60"
                 >
-                  Request Password Reset Token
+                  {resetForm.formState.isSubmitting ? 'Requesting Reset Link...' : 'Request Password Reset Link'}
+                </button>
+              </form>
+            ) : null}
+
+            {tab === 'confirmReset' ? (
+              <form
+                onSubmit={confirmResetForm.handleSubmit(onConfirmReset)}
+                className="space-y-4"
+                noValidate
+              >
+                <p className="text-xs leading-relaxed text-slate-400">
+                  Choose a new password. Reset links expire after 15 minutes and can only be used once.
+                </p>
+                <input type="hidden" {...confirmResetForm.register('token')} />
+                <FormField
+                  label="New Password"
+                  htmlFor="reset-new-password"
+                  required
+                  error={confirmResetForm.formState.errors.newPassword?.message}
+                >
+                  <input
+                    id="reset-new-password"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="At least 8 characters"
+                    className={INPUT_CLASSES}
+                    {...confirmResetForm.register('newPassword')}
+                  />
+                </FormField>
+                <button
+                  type="submit"
+                  disabled={confirmResetForm.formState.isSubmitting}
+                  className="w-full rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-4 py-2.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-60"
+                >
+                  {confirmResetForm.formState.isSubmitting ? 'Resetting Password...' : 'Set New Password'}
                 </button>
               </form>
             ) : null}
@@ -377,29 +466,31 @@ export function AuthPage() {
                 </p>
               )}
 
-              <div className="mt-4 space-y-2 border-t border-slate-800 pt-4">
-                <p className="text-[11px] font-medium text-slate-300">
-                  Seeded Demo Accounts (Real Server Auth):
-                </p>
-                <div className="grid gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void quickLoginDemo('maya.chen@campus.edu', 'FindoraStudent2026!')}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-400/35 bg-cyan-500/12 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    Sign In as Demo Student (Maya)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void quickLoginDemo('mod.safety@campus.edu', 'FindoraMod2026!')}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/12 px-3 py-2 text-xs font-medium text-violet-200 hover:bg-violet-500/20"
-                  >
-                    <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-                    Sign In as Demo Moderator (Alex)
-                  </button>
+              {import.meta.env.DEV ? (
+                <div className="mt-4 space-y-2 border-t border-slate-800 pt-4">
+                  <p className="text-[11px] font-medium text-slate-300">
+                    Seeded Demo Accounts (Real Server Auth):
+                  </p>
+                  <div className="grid gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void quickLoginDemo('maya.chen@campus.edu', 'FindoraStudent2026!')}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-400/35 bg-cyan-500/12 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      Sign In as Demo Student (Maya)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void quickLoginDemo('mod.safety@campus.edu', 'FindoraMod2026!')}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/12 px-3 py-2 text-xs font-medium text-violet-200 hover:bg-violet-500/20"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                      Sign In as Demo Moderator (Alex)
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : null}
             </section>
 
             <div className="rounded-xl border border-slate-800 bg-[#090E1A] p-4 text-[11px] leading-relaxed text-slate-400">

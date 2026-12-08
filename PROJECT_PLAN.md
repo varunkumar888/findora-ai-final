@@ -13,7 +13,7 @@ Workspace and host inspection revealed:
 - **Configured external credentials:** None currently set (`GEMINI_API_KEY`, `SUPABASE_URL`, `DATABASE_URL` are `NOT_SET`).
 - **Available built-in AI/Asset tools:** Antigravity `image-generator` and `browser` subagent for visual asset generation and real browser E2E testing.
 
-**Engineering Consequence:** We adopt a unified **TypeScript full-stack architecture** (React + Vite frontend, Node.js 22 + Express + TypeScript backend, `node:sqlite` local database with PostgreSQL/pgvector migration parity, `jimp` + deterministic TF-IDF/BM25 local AI pipelines + optional `@google/genai` multimodal upgrade when `GEMINI_API_KEY` is provided). This guarantees 100% genuine, verifiable execution offline/out-of-the-box with zero fake AI and zero fragile native Python build dependencies.
+**Current implementation note:** The repository implements React + Vite, Node.js 22 + Express, SQLite/WAL, Jimp-based local image features, deterministic text/context matching, and optional schema-validated Gemini description enrichment. PostgreSQL/pgvector parity and Gemini multimodal vision are not implemented. See [ARCHITECTURE.md](./ARCHITECTURE.md) and [PROJECT_STATUS.md](./PROJECT_STATUS.md) for verified scope.
 
 ## 3. Incremental Phase Roadmap
 
@@ -22,7 +22,7 @@ Workspace and host inspection revealed:
 | **Phase 0** | Workspace Discovery & Planning | Inspect environment, define architecture, risks, DB schema, and create all 6 planning docs. | **Complete** |
 | **Phase 1** | Product Design & UX | Define user journeys, design tokens (dark navy/charcoal + cyan/electric blue + violet), component architecture, custom generated visual assets, and responsive shell prototype verified in browser. | **Complete** |
 | **Phase 2** | Frontend Foundation | Implement React + Vite + Tailwind + Router + TanStack Query + RHF/Zod app shell, all 11 required pages, typed models, reusable components, and accessible navigation. | **Complete** |
-| **Phase 3** | Backend & Database | Implement SQLite (`node:sqlite`) migrations (plus Postgres/pgvector SQL parity), Express TypeScript API, real `scrypt` + signed `HttpOnly` cookie auth, RBAC, secure file upload validation, rate limiting, audit logging, and API tests. | **Complete** |
+| **Phase 3** | Backend & Database | Implement SQLite (`node:sqlite`) migrations, Express TypeScript API, `scrypt` + `HttpOnly` session auth, RBAC, upload validation, rate limiting, audit logging, and API tests. | **Complete locally; SQLite only** |
 | **Phase 4** | AI Intelligence & Matching Engine | Implement real pixel-level CV analysis + perceptual hashing (`jimp`), TF-IDF/BM25 + attribute extraction, campus spatial graph + temporal compatibility, missing-data-aware hybrid ranking, confidence bands, and optional Gemini multimodal integration. | **Complete** |
 | **Phase 5** | Investigation Orchestration & Reliability | Implement 10-stage, 10-state typed orchestrator (`InvestigationOrchestrator` + `stateMachine.ts`), SQLite v3 orchestration/retry persistence, timeouts, bounded exponential backoff, idempotency, cancellation, startup crash recovery, resilient Gemini fallback, and live `/workspace` controls. | **Complete** |
 | **Phase 6** | Ownership Verification & Recovery | Connect Notifications, Verification Center (blind challenge + moderator Approve/Reject), and Recovery Handover (`requested`, `scheduled`, `awaiting_confirmation`, `completed`, `cancelled`, `disputed`, `handover_events`) end-to-end with multi-user Playwright E2E verification. | **Complete** |

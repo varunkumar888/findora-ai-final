@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
@@ -70,6 +71,136 @@ afterEach(() => {
 });
 
 describe('Phase 5 Investigation Orchestration & Reliability', () => {
+  it('locks legacy unreviewed handovers during the v5 migration without losing history', () => {
+    const db = openDatabase(':memory:');
+    db.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        filename TEXT NOT NULL UNIQUE,
+        applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../db/migrations');
+    const priorMigrations = fs
+      .readdirSync(migrationsDir)
+      .filter((name) => /^\d+_.*\.sql$/.test(name) && Number(name.split('_')[0]) <= 4)
+      .sort();
+    for (const filename of priorMigrations) {
+      const version = Number(filename.split('_')[0]);
+      const sql = fs.readFileSync(path.join(migrationsDir, filename), 'utf8');
+      const disableFk = sql.includes('-- pragma:disable-fk');
+      if (disableFk) db.exec('PRAGMA foreign_keys = OFF;');
+      db.exec('BEGIN;');
+      try {
+        db.exec(sql);
+        db.prepare('INSERT INTO schema_migrations (version, filename) VALUES (?, ?)').run(
+          version,
+          filename,
+        );
+        db.exec('COMMIT;');
+      } catch (error) {
+        db.exec('ROLLBACK;');
+        throw error;
+      } finally {
+        if (disableFk) db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, full_name, role, campus_id)
+       VALUES (?, ?, 'hash', ?, ?, ?)`,
+    ).run('legacy-owner', 'owner@example.test', 'Owner', 'student', 'O-1');
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, full_name, role, campus_id)
+       VALUES (?, ?, 'hash', ?, ?, ?)`,
+    ).run('legacy-finder', 'finder@example.test', 'Finder', 'student', 'F-1');
+    db.prepare(
+      `INSERT INTO users (id, email, password_hash, full_name, role, campus_id)
+       VALUES (?, ?, 'hash', ?, ?, ?)`,
+    ).run('legacy-moderator', 'moderator@example.test', 'Moderator', 'moderator', 'M-1');
+
+    const insertReport = db.prepare(
+      `INSERT INTO reports (
+        id, reporter_id, report_type, title, category, description, color,
+        event_at, campus_zone_id, location_detail_redacted
+      ) VALUES (?, ?, ?, ?, 'other', 'legacy fixture', 'gray', datetime('now'), 'zone', 'private')`,
+    );
+    insertReport.run('legacy-lost', 'legacy-owner', 'lost', 'Legacy Item');
+    insertReport.run('legacy-found', 'legacy-finder', 'found', 'Legacy Item');
+
+    const insertSession = db.prepare(
+      `INSERT INTO verification_sessions (
+        id, lost_report_id, found_report_id, claimant_id, item_title, status,
+        attempt_count, reviewed_by_id, review_notes, reviewed_at
+      ) VALUES (?, 'legacy-lost', 'legacy-found', 'legacy-owner', 'Legacy Item', 'verified', ?, ?, ?, ?)`,
+    );
+    insertSession.run('legacy-auto-verified', 1, null, null, null);
+    insertSession.run(
+      'legacy-unsubstantiated-approval',
+      0,
+      'legacy-moderator',
+      'Previously approved without a matched attempt.',
+      new Date().toISOString(),
+    );
+    insertSession.run('legacy-completed-history', 0, null, null, null);
+    db.prepare(
+      `INSERT INTO verification_attempts (id, session_id, attempt_number, passed, evaluator_notes)
+       VALUES ('legacy-passing-attempt', 'legacy-auto-verified', 1, 1, 'Evidence matched.')`,
+    ).run();
+
+    const insertHandover = db.prepare(
+      `INSERT INTO handovers (
+        id, verification_session_id, owner_id, finder_id, item_title,
+        campus_safe_spot, scheduled_window, status,
+        owner_confirmed, finder_confirmed, contact_consent_owner, contact_consent_finder
+      ) VALUES (?, ?, 'legacy-owner', 'legacy-finder', 'Legacy Item', 'Library desk', 'Today', ?, 1, 1, 1, 1)`,
+    );
+    insertHandover.run('legacy-active-handover', 'legacy-auto-verified', 'scheduled');
+    insertHandover.run('legacy-unsubstantiated-handover', 'legacy-unsubstantiated-approval', 'requested');
+    insertHandover.run('legacy-completed-handover', 'legacy-completed-history', 'completed');
+
+    const migration = runMigrations(db);
+    expect(migration.currentVersion).toBe(5);
+    const statuses = db
+      .prepare('SELECT id, status FROM verification_sessions ORDER BY id')
+      .all() as Array<{ id: string; status: string }>;
+    expect(statuses).toEqual([
+      { id: 'legacy-auto-verified', status: 'pending_review' },
+      { id: 'legacy-completed-history', status: 'verified' },
+      { id: 'legacy-unsubstantiated-approval', status: 'escalated' },
+    ]);
+
+    const handovers = db
+      .prepare(
+        `SELECT id, status, owner_confirmed, finder_confirmed,
+                contact_consent_owner, contact_consent_finder
+         FROM handovers ORDER BY id`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      owner_confirmed: number;
+      finder_confirmed: number;
+      contact_consent_owner: number;
+      contact_consent_finder: number;
+    }>;
+    expect(handovers[0]).toMatchObject({
+      id: 'legacy-active-handover',
+      status: 'awaiting_verification',
+      owner_confirmed: 0,
+      finder_confirmed: 0,
+      contact_consent_owner: 0,
+      contact_consent_finder: 0,
+    });
+    expect(handovers[1]).toMatchObject({ id: 'legacy-completed-handover', status: 'completed' });
+    expect(handovers[2]).toMatchObject({
+      id: 'legacy-unsubstantiated-handover',
+      status: 'awaiting_verification',
+    });
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toHaveLength(0);
+    db.close();
+  });
+
   it('enforces explicit state transitions and rejects invalid transitions', () => {
     expect(VALID_STATE_TRANSITIONS.queued).toContain('validating');
     expect(VALID_STATE_TRANSITIONS.failed).toEqual(['queued']);
@@ -85,9 +216,9 @@ describe('Phase 5 Investigation Orchestration & Reliability', () => {
     );
   });
 
-  it('upgrades existing v2 databases safely to v4 and preserves seeded data', () => {
+  it('upgrades existing databases safely to v5 and preserves seeded data', () => {
     const { db, migrationVersion } = createTestEnv();
-    expect(migrationVersion).toBe(4);
+    expect(migrationVersion).toBe(5);
 
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -100,7 +231,7 @@ describe('Phase 5 Investigation Orchestration & Reliability', () => {
 
     const rerun = runMigrations(db);
     expect(rerun.applied).toHaveLength(0);
-    expect(rerun.currentVersion).toBe(4);
+    expect(rerun.currentVersion).toBe(5);
     db.close();
   });
 

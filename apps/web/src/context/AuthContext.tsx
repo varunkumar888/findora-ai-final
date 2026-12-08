@@ -1,6 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { UserRole } from '@findora/shared';
-import { apiRequest, setCachedCsrfToken, setUnauthorizedHandler } from '../lib/apiClient';
+import {
+  ApiClientError,
+  apiRequest,
+  setCachedCsrfToken,
+  setUnauthorizedHandler,
+} from '../lib/apiClient';
 
 export interface AuthenticatedUser {
   id: string;
@@ -40,8 +45,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const res = await apiRequest<{ user: AuthenticatedUser; csrfToken: string }>('/api/auth/me');
       setUser(res.user);
       setCachedCsrfToken(res.csrfToken);
-    } catch {
+    } catch (err) {
       setUser(null);
+      setError(
+        err instanceof ApiClientError && err.status === 401
+          ? null
+          : err instanceof ApiClientError
+            ? err.message
+            : 'Unable to verify your session. Check the API connection and retry.',
+      );
     } finally {
       setLoading(false);
     }
@@ -50,6 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
+      setError(null);
     });
     void refreshSession();
     return () => setUnauthorizedHandler(null);
@@ -62,6 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
     setCachedCsrfToken(res.csrfToken);
     setUser(res.user);
+    setError(null);
     return res.user;
   };
 
@@ -78,6 +92,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
     setCachedCsrfToken(res.csrfToken);
     setUser(res.user);
+    setError(null);
     return res.user;
   };
 
@@ -85,6 +100,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await apiRequest('/api/auth/logout', { method: 'POST' });
     setCachedCsrfToken(null);
     setUser(null);
+    setError(null);
   };
 
   return (

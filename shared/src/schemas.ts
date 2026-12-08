@@ -43,6 +43,11 @@ export const passwordResetSchema = z.object({
   email: z.string().trim().email('Enter the email associated with your account'),
 });
 
+export const passwordResetConfirmSchema = z.object({
+  token: z.string().regex(/^[a-f0-9]{64}$/i, 'Reset link token is invalid'),
+  newPassword: z.string().min(8, 'Password must be at least 8 characters'),
+});
+
 export const reportLostStep1Schema = z.object({
   title: z.string().trim().min(4, 'Item name must be at least 4 characters').max(120),
   category: z.enum([
@@ -160,6 +165,7 @@ export const handoverCancelSchema = z.object({
 export type LoginInput = z.infer<typeof loginSchema>;
 export type SignupInput = z.infer<typeof signupSchema>;
 export type PasswordResetInput = z.infer<typeof passwordResetSchema>;
+export type PasswordResetConfirmInput = z.infer<typeof passwordResetConfirmSchema>;
 export type ReportLostInput = z.infer<typeof reportLostSchema>;
 export type ReportFoundInput = z.infer<typeof reportFoundSchema>;
 export type VerificationCreateInput = z.infer<typeof verificationCreateSchema>;

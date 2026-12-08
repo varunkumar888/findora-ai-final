@@ -351,14 +351,20 @@ export function RecoveryPage() {
                     <div>
                       <p className="font-semibold">Ownership Verification Required Before Handover</p>
                       <p className="mt-1 text-amber-100/85">
-                        Handover scheduling and contact consent remain locked until {activeHandover.verificationSessionId} passes verification (currently {activeHandover.verificationStatus}).
+                        {activeHandover.verificationStatus === 'pending_review'
+                          ? 'Ownership evidence matched, but a campus moderator must approve it before recovery or contact sharing is allowed.'
+                          : activeHandover.verificationStatus === 'expired'
+                            ? 'The ownership verification expired. This handover cannot proceed; start a new verification request if appropriate.'
+                            : `Handover scheduling and contact consent remain locked until a campus moderator approves ${activeHandover.verificationSessionId} (currently ${activeHandover.verificationStatus.replace(/_/g, ' ')}).`}
                       </p>
                       <Link
                         to={`/verification?session=${encodeURIComponent(activeHandover.verificationSessionId)}`}
                         className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
                       >
                         <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                        Complete Verification ({activeHandover.verificationSessionId})
+                        {activeHandover.verificationStatus === 'pending_review'
+                          ? 'View Moderator Review'
+                          : 'Complete Verification'}
                       </Link>
                     </div>
                   </div>

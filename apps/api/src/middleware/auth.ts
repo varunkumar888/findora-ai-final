@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { UserRole } from '@findora/shared';
 import type { AppConfig } from '../config.js';
 import { sha256Hex } from '../security/crypto.js';
+import { isDemoModeratorAccount } from '../security/demoAccounts.js';
 import { ApiError } from './errors.js';
 
 export const SESSION_COOKIE_NAME = 'findora_session';
@@ -86,6 +87,17 @@ export function createAuthMiddleware(db: DatabaseSync, config: AppConfig) {
     }
 
     if (Date.parse(row.expires_at) <= Date.now()) {
+      db.prepare("UPDATE auth_sessions SET revoked_at = datetime('now') WHERE id = ?").run(
+        row.session_id,
+      );
+      next();
+      return;
+    }
+
+    if (
+      config.nodeEnv === 'production' &&
+      isDemoModeratorAccount({ id: row.user_id, email: row.email })
+    ) {
       db.prepare("UPDATE auth_sessions SET revoked_at = datetime('now') WHERE id = ?").run(
         row.session_id,
       );
